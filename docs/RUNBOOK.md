@@ -86,7 +86,8 @@ and re-embed and re-index it. For latency-only runs at 10M without a GPU, set `e
 ## 6. Reading the results
 
 `work/<name>/results/RESULTS.md` contains every table, and the same directory holds the `*.png` plots.
-Copy the headline numbers into the README's [N] placeholders.
+`work/` is ignored by git, so copy the file into the repository together with a note of the machine it ran on, then add
+the headline numbers to the README.
 
 ## Operations
 
