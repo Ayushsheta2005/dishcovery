@@ -50,6 +50,10 @@ def _http(method: str, url: str, body: Optional[dict] = None, timeout: float = 3
 # ------------------------------------------------------------------ latency
 
 def bench_load(cfg: Config, args=None) -> dict:
+    """Latency against offered load, with every cache bypassed (`bench cache` measures those).
+
+    The query log repeats itself, so with caches on this would mostly time cache hits.
+    """
     from dishcovery.bench.loadgen import run_open_loop
 
     lt = cfg["loadtest"]
@@ -57,19 +61,31 @@ def bench_load(cfg: Config, args=None) -> dict:
     duration = getattr(args, "duration", None) or lt["duration_s"]
     system = getattr(args, "system", None) or lt["system"]
     qs = _queries(cfg)
+    asyncio.run(run_open_loop(cfg.gateway_url, qs, min(qps_list), min(duration, 5), system=system,
+                              seed=99, extra={"nocache": "1"}))  # warm-up: pages and connections; discarded
     out = []
-    for qps in qps_list:
-        # Result cache off: this measures the engine; `bench cache` measures the cache.
-        r = asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, duration, system=system,
+    for i, qps in enumerate(qps_list):
+        r = asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, duration, system=system, seed=i,
                                       max_inflight=lt["concurrency_cap"], extra={"nocache": "1"}))
         e = r["e2e"]
         print(f"qps {qps:>6}: achieved {r['achieved_qps']:.1f}, p50 {e['p50_ms']:.2f} ms, p95 {e['p95_ms']:.2f}, "
               f"p99 {e['p99_ms']:.2f}, errors {r['errors']}, dropped {r['dropped']}", flush=True)
         out.append(r)
     stats = _http("GET", cfg.gateway_url + "/stats")
-    return _save(cfg, f"load_{system}", {"system": system, "runs": out, "docs": _doc_count(cfg),
+    return _save(cfg, f"load_{system}", {"system": system, "runs": out, "docs": _doc_count(cfg), "caches": "bypassed",
                                           "shards": cfg["index"]["shards"], "replicas": cfg["index"]["replicas"],
                                           "gateway_stats": stats})
+
+
+def _balanced(run, a: dict, b: dict) -> tuple:
+    """Run a, b, b, a so that neither side always goes second onto a warmer system. Returns both runs of each."""
+    r = [run(a, 0), run(b, 0), run(b, 1), run(a, 1)]
+    return [r[0], r[3]], [r[1], r[2]]
+
+
+def _worst(runs: List[dict]) -> dict:
+    """Of repeated runs, the one with the higher p99; all are kept in the result file."""
+    return max(runs, key=lambda r: r["e2e"]["p99_ms"])
 
 
 def _doc_count(cfg: Config) -> int:
@@ -85,9 +101,12 @@ def bench_cache(cfg: Config, args=None) -> dict:
     qs = _queries(cfg)
     qps = float(args.qps.split(",")[0]) if getattr(args, "qps", None) else cfg["loadtest"]["qps"][0]
     dur = getattr(args, "duration", None) or cfg["loadtest"]["duration_s"]
-    off = asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, dur, extra={"nocache": "1"}))
-    on = asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, dur))
-    return _save(cfg, "cache", {"qps": qps, "cache_off": off, "cache_on": on})
+    def run(extra: dict, seed: int) -> dict:
+        return asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, dur, seed=seed, extra=extra))
+    off, on = _balanced(run, {"nocache": "1"}, {})
+    return _save(cfg, "cache", {"qps": qps, "cache_off": _worst(off), "cache_on": _worst(on), "all": [off, on],
+                                "distinct_queries": len({(q["text"], q.get("lat"), q.get("time")) for q in qs}),
+                                "queries": len(qs)})
 
 
 def bench_hedging(cfg: Config, args=None) -> dict:
@@ -104,10 +123,11 @@ def bench_hedging(cfg: Config, args=None) -> dict:
     try:
         for u in slow:
             _http("POST", u + "/admin/fault", fault)
-        res = {}
-        for hedge in ("0", "1"):
-            res["hedge_on" if hedge == "1" else "hedge_off"] = asyncio.run(
-                run_open_loop(cfg.gateway_url, qs, qps, dur, extra={"hedge": hedge, "nocache": "1"}))
+
+        def run(extra: dict, seed: int) -> dict:
+            return asyncio.run(run_open_loop(cfg.gateway_url, qs, qps, dur, seed=seed, extra=extra))
+        off, on = _balanced(run, {"hedge": "0", "nocache": "1"}, {"hedge": "1", "nocache": "1"})
+        res = {"hedge_off": _worst(off), "hedge_on": _worst(on), "all": [off, on]}
     finally:
         for u in slow:
             _http("POST", u + "/admin/fault", {})
@@ -170,13 +190,17 @@ def bench_codecs(cfg: Config, args=None) -> dict:
 def bench_merge(cfg: Config, args=None, limit: int = 0) -> dict:
     limit = limit or min(_doc_count(cfg), 300000)
     out = {}
+    qfile = cfg.path("tmp", "merge_queries.txt")
+    os.makedirs(os.path.dirname(qfile), exist_ok=True)
+    with open(qfile, "w") as f:
+        f.write("\n".join(dict.fromkeys(q["text"] for q in _queries(cfg, 1000))) + "\n")
     policies = {"tiered": {"type": "tiered", "floor_segment_bytes": 1 << 20, "segments_per_tier": 8},
                 "log": {"type": "log", "merge_factor": 8, "min_merge_bytes": 1 << 20},
                 "none": {"type": "none"}}
     for name, pol in policies.items():
         r = subprocess.run([binary("bench_merge"), "--docs", cfg.docs_path, "--schema", cfg.schema_path,
                             "--policy", json.dumps(pol), "--limit", str(limit), "--batch", "2000",
-                            "--flush-every", "3", "--work", cfg.path("tmp", f"merge_{name}")],
+                            "--flush-every", "3", "--queries", qfile, "--work", cfg.path("tmp", f"merge_{name}")],
                            capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(r.stderr[-2000:])
@@ -202,13 +226,19 @@ def _shard_search(url: str, body: dict) -> dict:
 
 
 def bench_filter(cfg: Config, args=None, n: int = 200) -> dict:
-    """Post-filter vs filter-aware retrieval on shard 0 (BM25 path, k=100)."""
+    """What pruning and early filtering each save on shard 0 (BM25 path, k=100, no caches).
+
+    exhaustive        score every match, then drop what the filter rejects
+    post_filter       the same with MaxScore pruning
+    filter_aware      MaxScore, skipping to documents the filter admits (the default)
+    post_filter_topk  over-fetch k x 10, then filter: fast but loses results
+    """
     from dishcovery.qu.pipeline import QueryUnderstanding
 
     qu = QueryUnderstanding.load(cfg.qu_dir)
     url = cfg.shard_urls()[0][0]
     rng = random.Random(0)
-    rows = {"filter_aware": [], "post_filter": [], "post_filter_topk": []}
+    rows = {"exhaustive": [], "post_filter": [], "filter_aware": [], "post_filter_topk": []}
     recall_topk = []
     for q in _queries(cfg, n * 3)[:n]:
         sq = qu.parse(q["text"])
@@ -221,25 +251,61 @@ def bench_filter(cfg: Config, args=None, n: int = 200) -> dict:
         body = {"terms": terms, "filter": flt, "paths": {"bm25": {"k": 100}}, "filter_cache": False,
                 "postings_cache": False}
         res = {}
-        for mode in rows:
-            r = _shard_search(url, dict(body, filter_mode=mode))
+        for mode in rng.sample(list(rows), len(rows)):  # random order: the first one touches cold pages
+            r = _shard_search(url, dict(body, filter_mode="post_filter" if mode == "exhaustive" else mode,
+                                        prune=mode != "exhaustive"))
             res[mode] = r
             rows[mode].append({"bm25_us": r["timings_us"]["bm25"], "filter_us": r["timings_us"]["filter"],
                                "scored": r["paths"]["bm25"]["scored"], "admissible": r["filter_cardinality"]})
-        exact = {(h[0], h[1]) for h in res["post_filter"]["paths"]["bm25"]["hits"]}
+        exact = {(h[0], h[1]) for h in res["exhaustive"]["paths"]["bm25"]["hits"]}
         got = {(h[0], h[1]) for h in res["post_filter_topk"]["paths"]["bm25"]["hits"]}
         if exact:
             recall_topk.append(len(exact & got) / len(exact))
 
     def summ(v: List[dict]) -> dict:
         b = sorted(x["bm25_us"] for x in v)
-        return {"queries": len(v), "bm25_p50_us": b[len(b) // 2], "bm25_p99_us": b[int(0.99 * (len(b) - 1))],
+        t = sorted(x["bm25_us"] + x["filter_us"] for x in v)
+        return {"queries": len(v), "total_p50_us": t[len(t) // 2], "total_p99_us": t[int(0.99 * (len(t) - 1))],
+                "bm25_p50_us": b[len(b) // 2], "bm25_p99_us": b[int(0.99 * (len(b) - 1))],
                 "mean_scored_docs": statistics.mean(x["scored"] for x in v),
                 "mean_admissible_docs": statistics.mean(x["admissible"] for x in v)}
     out = {m: summ(v) for m, v in rows.items() if v}
     out["post_filter_topk_recall_at_100"] = statistics.mean(recall_topk) if recall_topk else None
     print(json.dumps(out, indent=2))
     return _save(cfg, "filter", out)
+
+
+def bench_pruning(cfg: Config, args=None, n: int = 500) -> dict:
+    """MaxScore against scoring every match: same results, no filter, no caches."""
+    from dishcovery.qu.pipeline import QueryUnderstanding
+
+    qu = QueryUnderstanding.load(cfg.qu_dir)
+    url = cfg.shard_urls()[0][0]
+    rng = random.Random(1)
+    texts = list(dict.fromkeys(q["text"] for q in _queries(cfg, 5000)))[:n]
+    out: Dict[str, Any] = {}
+    for k in (10, 100, 1000):
+        rows: Dict[bool, List[dict]] = {True: [], False: []}
+        for text in texts:
+            terms = [{"text": t.text, "weight": t.weight, "group": t.group} for t in qu.parse(text).terms]
+            if not terms:
+                continue
+            scores = {}
+            for prune in rng.sample([True, False], 2):
+                p = _shard_search(url, {"terms": terms, "paths": {"bm25": {"k": k}}, "prune": prune,
+                                        "postings_cache": False})
+                rows[prune].append({"us": p["timings_us"]["bm25"], "scored": p["paths"]["bm25"]["scored"]})
+                scores[prune] = [round(h[2], 3) for h in p["paths"]["bm25"]["hits"]]
+            assert len(scores[True]) == len(scores[False]) and all(
+                abs(a - b) < 0.01 for a, b in zip(scores[True], scores[False])), text
+        out[str(k)] = {
+            ("maxscore" if prune else "exhaustive"): {
+                "queries": len(v), "p50_us": sorted(x["us"] for x in v)[len(v) // 2],
+                "p99_us": sorted(x["us"] for x in v)[int(0.99 * (len(v) - 1))],
+                "mean_us": statistics.mean(x["us"] for x in v),
+                "mean_scored": statistics.mean(x["scored"] for x in v)} for prune, v in rows.items()}
+        print(k, json.dumps(out[str(k)]), flush=True)
+    return _save(cfg, "pruning", out)
 
 
 def bench_hnsw(cfg: Config, args=None, n: int = 200) -> dict:

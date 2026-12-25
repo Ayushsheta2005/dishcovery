@@ -45,8 +45,8 @@ def write_results_md(cfg: Config) -> str:
         imp = list(m.get("importance", {}).items())[:12]
         parts.append("## LambdaMART\n")
         parts.append(f"backend `{m['backend']}`, labels `{m['label_source']}`, {m['train_queries']} train / "
-                     f"{m['valid_queries']} valid queries; validation NDCG@10 {m['valid_ndcg10_ltr']:.4f} vs "
-                     f"RRF order {m['valid_ndcg10_rrf']:.4f} ({m['note']}).\n")
+                     f"{m['valid_queries']} valid / {m['test_queries']} test queries; test NDCG@10 "
+                     f"{m['test_ndcg10_ltr'] or 0:.4f} vs RRF order {m['test_ndcg10_rrf'] or 0:.4f} ({m['note']}).\n")
         parts.append(_table(["feature", "gain share"], [[k, v] for k, v in imp]) + "\n")
     # Index size vs corpus size, build throughput (from the indexer's build reports).
     builds = []
@@ -66,16 +66,22 @@ def write_results_md(cfg: Config) -> str:
                      f"(+ {vec_bytes / 2**20:.1f} MiB of float32 embeddings; vectors + HNSW dominate the index).\n")
     f = _load(cfg, "filter")
     if f:
-        rows = [[m, v["bm25_p50_us"], v["bm25_p99_us"], v["mean_scored_docs"], v["mean_admissible_docs"]]
+        rows = [[m, v["total_p50_us"], v["total_p99_us"], v["mean_scored_docs"], v["mean_admissible_docs"]]
                 for m, v in f.items() if isinstance(v, dict)]
-        parts.append("## Post-filter vs filter-aware retrieval (BM25 path, one shard)\n")
+        parts.append("## Filtering and pruning (filter + BM25 time, one shard, no caches)\n")
         parts.append(_table(["mode", "p50 µs", "p99 µs", "docs scored", "docs admissible"], rows))
         parts.append(f"\npost_filter_topk (k×10 over-fetch) recall@100 vs exact: "
                      f"{f.get('post_filter_topk_recall_at_100')}\n")
+    pr = _load(cfg, "pruning")
+    if pr:
+        parts.append("## MaxScore vs exhaustive scoring (BM25 path, one shard, no filter)\n")
+        parts.append(_table(["k", "mode", "p50 µs", "p99 µs", "docs scored"],
+                            [[k, m, v["p50_us"], v["p99_us"], v["mean_scored"]]
+                             for k, d in pr.items() for m, v in d.items()]) + "\n")
     c = _load(cfg, "codecs")
     if c:
         rows = [[r["codec"], r["bits_per_posting"], r.get("decode_mints_s", 0)] for r in c if r["bench"] == "codec"]
-        parts.append("## Posting compression (real postings of shard 0)\n")
+        parts.append("## Posting compression (doc ids only, real postings of shard 0)\n")
         parts.append(_table(["codec", "bits/posting", "decode M ints/s"], rows))
         inter = [r for r in c if r["bench"] == "intersection"]
         if inter:

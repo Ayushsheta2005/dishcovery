@@ -3,7 +3,9 @@
 Arrivals follow a Poisson process at the target QPS and latency is measured
 from each request's *intended* start time, so a stalled server is charged for
 the queueing it causes (no coordinated omission). In-flight requests are capped;
-arrivals beyond the cap are counted as dropped rather than silently delayed.
+arrivals beyond the cap are dropped rather than silently delayed. A failed or
+dropped request counts in the percentiles as if it had taken the full timeout:
+leaving it out would make an overloaded server look faster.
 Per-stage latencies come from the gateway's ``timings_ms``.
 """
 from __future__ import annotations
@@ -20,11 +22,15 @@ import orjson
 from dishcovery.serving.metrics import LatencyHistogram
 
 
+TIMEOUT_S = 10.0
+
+
 async def run_open_loop(url: str, queries: Sequence[dict], qps: float, duration_s: float, system: str = "full",
                         k: int = 20, max_inflight: int = 512, seed: int = 0, extra: Optional[dict] = None) -> dict:
     rng = random.Random(seed)
     e2e = LatencyHistogram()
     stages: Dict[str, LatencyHistogram] = defaultdict(LatencyHistogram)
+    ok_only = LatencyHistogram()
     stats = {"sent": 0, "ok": 0, "errors": 0, "dropped": 0, "partial": 0, "cache_hits": 0}
     inflight = 0
     conn = aiohttp.TCPConnector(limit=max_inflight, keepalive_timeout=60)
@@ -40,15 +46,16 @@ async def run_open_loop(url: str, queries: Sequence[dict], qps: float, duration_
                 params.update({kk: str(v) for kk, v in extra.items()})
             try:
                 async with session.get(url + "/search", params=params,
-                                       timeout=aiohttp.ClientTimeout(total=10)) as r:
+                                       timeout=aiohttp.ClientTimeout(total=TIMEOUT_S)) as r:
                     body = await r.read()
                     done = time.perf_counter()
                     if r.status != 200:
-                        stats["errors"] += 1
-                        return
+                        raise RuntimeError(f"HTTP {r.status}")
                     data = orjson.loads(body)
                 stats["ok"] += 1
-                e2e.record_ms((done - intended) * 1000.0)
+                ms = (done - intended) * 1000.0
+                e2e.record_ms(ms)
+                ok_only.record_ms(ms)
                 if data.get("cache_hit"):
                     stats["cache_hits"] += 1
                 if (data.get("partial") or {}).get("failed_shards"):
@@ -57,6 +64,7 @@ async def run_open_loop(url: str, queries: Sequence[dict], qps: float, duration_
                     stages[name].record_ms(v)
             except Exception:
                 stats["errors"] += 1
+                e2e.record_ms(max(TIMEOUT_S, time.perf_counter() - intended) * 1000.0)
             finally:
                 inflight -= 1
 
@@ -73,10 +81,11 @@ async def run_open_loop(url: str, queries: Sequence[dict], qps: float, duration_
             stats["sent"] += 1
             if inflight >= max_inflight:
                 stats["dropped"] += 1
+                e2e.record_ms(TIMEOUT_S * 1000.0)
                 continue
             inflight += 1
             tasks.append(asyncio.ensure_future(one(rng.choice(queries), next_t)))
         await asyncio.gather(*tasks, return_exceptions=True)
         wall = time.perf_counter() - t0
     return {"target_qps": qps, "achieved_qps": stats["ok"] / wall, "duration_s": round(wall, 2), **stats,
-            "e2e": e2e.summary(), "stages": {k2: h.summary() for k2, h in sorted(stages.items())}}
+            "e2e": e2e.summary(), "ok_only": ok_only.summary(), "stages": {k2: h.summary() for k2, h in sorted(stages.items())}}

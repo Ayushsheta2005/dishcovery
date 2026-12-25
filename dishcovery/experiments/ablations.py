@@ -3,7 +3,8 @@
     quality    systems x query classes (hand labels if present, else weak — and labelled as such)
                  BM25 -> +QU -> +hybrid (RRF) -> +LambdaMART -> +MMR, Elasticsearch baselines,
                  QU stage ablations (no spell/segment, no synonym expansion)
-    filter     post-filter vs filter-aware retrieval: latency and docs scored
+    filter     exhaustive vs post-filter vs filter-aware retrieval: latency and docs scored
+    pruning    MaxScore vs scoring every match, without a filter
     codecs     raw / vbyte / pfor / roaring: size vs decode speed; skip lists vs linear AND
     merge      tiered vs leveled vs no merging: write amplification vs query latency
     hnsw       ef sweep: recall@100 vs latency against exact scan
@@ -52,6 +53,7 @@ def run_all(cfg: Config, only: Optional[List[str]] = None) -> Dict[str, str]:
     steps: Dict[str, Callable[[], object]] = {
         "quality": lambda: _quality(cfg),
         "filter": lambda: B.bench_filter(cfg),
+        "pruning": lambda: B.bench_pruning(cfg),
         "codecs": lambda: B.bench_codecs(cfg),
         "merge": lambda: B.bench_merge(cfg),
         "hnsw": lambda: B.bench_hnsw(cfg),

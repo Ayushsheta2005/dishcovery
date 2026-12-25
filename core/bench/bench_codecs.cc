@@ -147,8 +147,13 @@ int main(int argc, char** argv) {
     }
     Stopwatch dsw;
     uint64_t sink = 0;
-    for (auto& b : bms) b.for_each([&](uint32_t v) { sink += v; });
-    double s = dsw.elapsed_s();
+    for (int rep = 0; rep < 3; ++rep)  // materialised, like the block codecs above
+      for (auto& b : bms) {
+        out.clear();
+        b.for_each([&](uint32_t v) { out.push_back(v); });
+        sink += out.size();
+      }
+    double s = dsw.elapsed_s() / 3;
     std::cout << json{{"bench", "codec"}, {"codec", "roaring"}, {"bytes", bytes},
                       {"bits_per_posting", 8.0 * bytes / std::max<uint64_t>(postings, 1)},
                       {"decode_mints_s", postings / 1e6 / s}, {"checksum", sink}}
