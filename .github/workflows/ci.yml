@@ -11,6 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: C++ unit tests under the sanitizer
+        env:
+          ASAN_OPTIONS: detect_leaks=0   # one test leaks an index on purpose, to simulate a crash
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDC_NATIVE=OFF -DDC_BUILD_BENCH=OFF -D${{ matrix.option }}=ON
           cmake --build build -j"$(nproc)" --target dishcovery_tests
