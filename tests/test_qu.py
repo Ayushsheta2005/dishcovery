@@ -5,10 +5,12 @@ import time
 
 import pytest
 
+from dishcovery.labels.weak import parse_query
 from dishcovery.qu import QueryUnderstanding
 from dishcovery.qu.extract import extract
 from dishcovery.qu.intent import IntentClassifier
 from dishcovery.qu.lexicon import Lexicon
+from dishcovery.qu.text import query_tokens
 
 DISHES = ["chicken biryani", "veg biryani", "mutton biryani", "margherita pizza", "pepperoni pizza",
           "baingan bharta", "butter chicken", "garlic naan", "chapati", "roti", "pad thai", "masala dosa",
@@ -116,3 +118,14 @@ def test_parse_latency(qu):
         qu.parse(queries[i % len(queries)])
     per = (time.perf_counter() - t0) / 1000
     assert per < 0.003, per
+
+
+def test_decimal_numbers_keep_their_value(qu):
+    assert qu.parse("ramen 4.5 stars").filters.min_rating == 4.5
+    sq = qu.parse("ramen under $12.50")
+    assert sq.filters.max_price == 12.5 and sq.tokens == ["ramen"]
+    assert qu.parse("ramen within 2.5 km").radius_km == 2.5
+    # Outside a constraint the engine's tokens are still wanted.
+    assert qu.parse("ramen 7.5").tokens == ["ramen", "7", "5"]
+    assert parse_query("ramen under $12.50").max_price == 12.5
+    assert query_tokens("mr. ramen, vol.2 no.5 3.5") == ["mr", "ramen", "vol", "2", "no", "5", "3.5"]

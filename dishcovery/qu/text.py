@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import List
+from typing import Iterable, List
 
 _APOSTROPHES = "'’‘`´"
 _APOS_RE = re.compile("[" + re.escape(_APOSTROPHES) + "]")
 # Unicode-aware: keep letters/digits of any script, split on everything else.
 _NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
+# The same, except that a point between two digits stays ("4.5").
+_NON_ALNUM_KEEP_DECIMALS_RE = re.compile(r"(?:(?!(?<=\d)\.\d)[\W_])+", re.UNICODE)
 
 
 def fold(s: str) -> str:
@@ -30,6 +32,20 @@ def normalize(s: str) -> str:
     s = _APOS_RE.sub("", s)
     s = _NON_ALNUM_RE.sub(" ", s)
     return " ".join(s.split())
+
+
+def query_tokens(s: str) -> List[str]:
+    """Like ``tokenize`` but "4.5" stays one token, for the code that reads numbers.
+
+    The engine splits "4.5" into "4" and "5", so anything sent to it must go
+    through ``split_decimals`` first.
+    """
+    s = _APOS_RE.sub("", fold(s))
+    return _NON_ALNUM_KEEP_DECIMALS_RE.sub(" ", s).split()
+
+
+def split_decimals(tokens: Iterable[str]) -> List[str]:
+    return [p for t in tokens for p in t.split(".") if p]
 
 
 def tokenize(s: str) -> List[str]:

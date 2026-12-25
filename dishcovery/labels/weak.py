@@ -60,7 +60,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from dishcovery.data.schema import HOURS_HEX_LEN, MEAL_BUCKETS, hours_bit, time_slot
-from dishcovery.qu.text import normalize
+from dishcovery.qu.text import normalize, query_tokens, split_decimals
 
 WEAK_ANNOTATOR = "weak_v1"
 
@@ -204,10 +204,14 @@ class ParsedQuery:
     restaurant_intent: bool
 
 
+def _is_number(tok: str) -> bool:
+    return tok.replace(".", "", 1).isdigit()
+
+
 def parse_query(text: str) -> ParsedQuery:
     """Split a query into content tokens and constraints (see module docstring)."""
     norm = normalize(text)
-    toks = norm.split()
+    toks = query_tokens(text)
     content: List[str] = []
     diets: Set[str] = set()
     attrs: Set[str] = set()
@@ -229,11 +233,11 @@ def parse_query(text: str) -> ParsedQuery:
                     meal = "late_night"
             i += 2
             continue
-        if t in ("less", "up") and nxt in ("than", "to") and i + 2 < len(toks) and toks[i + 2].isdigit():
+        if t in ("less", "up") and nxt in ("than", "to") and i + 2 < len(toks) and _is_number(toks[i + 2]):
             max_price = float(toks[i + 2])
             i += 3
             continue
-        if t in _PRICE_WORDS and nxt is not None and nxt.isdigit():
+        if t in _PRICE_WORDS and nxt is not None and _is_number(nxt):
             max_price = float(nxt)
             i += 2
             continue
@@ -262,7 +266,7 @@ def parse_query(text: str) -> ParsedQuery:
         i += 1
     if "vegan" in diets:
         diets.discard("veg")  # vegan implies veg; keep the stricter label only
-    return ParsedQuery(norm, content, diets, attrs, meal, max_price, rest_intent)
+    return ParsedQuery(norm, split_decimals(content), diets, attrs, meal, max_price, rest_intent)
 
 
 def _name_key(name: str, generic: FrozenSet[str] = _NAME_GENERIC) -> str:

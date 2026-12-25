@@ -19,7 +19,7 @@ from dishcovery.qu.linker import EntityLinker
 from dishcovery.qu.segment import Segmenter
 from dishcovery.qu.symspell import SymSpell
 from dishcovery.qu.synonyms import SynonymTable
-from dishcovery.qu.text import normalize
+from dishcovery.qu.text import normalize, query_tokens, split_decimals
 from dishcovery.qu.types import QueryFilters, QueryTerm, StructuredQuery
 
 # Attribute vocabulary: never spell-corrected, and known to the segmenter so
@@ -159,12 +159,12 @@ class QueryUnderstanding:
         cfg = self.cfg
         sq = StructuredQuery(raw=query)
         sq.normalized = normalize(query)
-        tokens = sq.normalized.split()
+        tokens = query_tokens(query)
         if cfg.spell or cfg.segment:
             tokens, sources, sq.corrections = self._correct(tokens)
         else:
             sources = ["query"] * len(tokens)
-        sq.corrected = " ".join(tokens)
+        sq.corrected = " ".join(split_decimals(tokens))
 
         if cfg.extract:
             ex = extract(tokens)
@@ -176,7 +176,8 @@ class QueryUnderstanding:
             content = ex.content
         else:
             sq.filters = QueryFilters()
-            content = tokens
+            content = list(tokens)
+        content = split_decimals(content)
         # Map content tokens back to their correction source.
         src_of: Dict[str, str] = {}
         for t, s in zip(tokens, sources):
