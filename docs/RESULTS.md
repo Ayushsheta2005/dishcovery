@@ -48,6 +48,51 @@ over the same vectors takes 5.1 ms.
 Before the change, a larger `ef` could not help: copies of one dish filled each other's neighbour lists and cut off the
 rest of the graph.
 
+Inside the engine, where each shard has two segments with a graph each, recall@100 is 0.988 at `ef` 100 and 0.998 at
+`ef` 400.
+
+## Skipping work in keyword search
+
+One shard, one thread, no caches. MaxScore returns the same results as scoring every match; tests check this.
+
+| k | MaxScore p50 | Every match p50 | Documents scored, MaxScore | Every match |
+|---|---|---|---|---|
+| 10 | 0.29 ms | 0.71 ms | 5,258 | 23,807 |
+| 100 | 0.52 ms | 0.84 ms | 7,914 | 23,807 |
+| 1000 | 1.00 ms | 1.13 ms | 14,854 | 23,807 |
+
+With the query's filters (delivery area, diet, price, hours), time for filter and scoring together:
+
+| Mode | p50 | p99 | Documents scored |
+|---|---|---|---|
+| Filter inside the scoring loop (default) | 0.44 ms | 3.28 ms | 189 |
+| Score every match, then filter | 1.16 ms | 6.64 ms | 25,587 |
+| MaxScore, filter late | 1.13 ms | 7.18 ms | 24,726 |
+| Take the top 10 x k, then filter | 1.28 ms | 9.95 ms | 15,867 |
+
+The last one also misses most of the answer: it finds 15% of the true top 100.
+
+## Engine under load
+
+Open-loop arrivals for 30 seconds per rate, sent straight to one replica of each of the 2 shards. A request is the first
+phase of a hybrid query (BM25, filtered vector and location search, filters not cached) and ends when the slower shard
+answers. Client and shards share the laptop. Latency counts from the planned send time, in buckets about 15% wide.
+
+| Queries per second | Achieved | p50 | p95 | p99 |
+|---|---|---|---|---|
+| 50 | 49.8 | 7.2 ms | 14.4 ms | 14.4 ms |
+| 100 | 98.3 | 4.7 ms | 14.4 ms | 14.4 ms |
+| 200 | 198.7 | 4.7 ms | 14.4 ms | 25.2 ms |
+| 400 | 401.0 | 6.2 ms | 16.6 ms | 38.3 ms |
+| 800 | 521.8 | saturated | saturated | saturated |
+
+This leaves out query understanding, embedding the query, the feature phase and ranking, so it is not the latency a user
+would see.
+
+## Time until a write is searchable
+
+Visible on all replicas after 186 ms at the median, 197 ms at p95 and 261 ms at worst, with a refresh every 200 ms.
+
 ## Cost of durable writes
 
 One document per write, no embeddings, 3 seconds per run, median of 3 runs. "Synced" waits for `F_FULLFSYNC`, the macOS
@@ -64,7 +109,9 @@ one.
 
 ## Not measured
 
-- Latency under load, hedging, the result cache and time until a write is searchable, at this corpus size.
+- End-to-end latency through the Python gateway, hedging and the result cache. One run was made and is not reported as a
+  result: requests timed out from 10 queries per second upwards while the laptop was low on memory, and the cause has not
+  been established.
 - Ranking quality. The evaluation on the public WANDS judgements is written (`dishcovery/experiments/wands.py`) but has
   not been run, and the 50 food queries have not been graded by hand.
 - Anything on real Yelp data, at 10M documents, or against Elasticsearch.
@@ -74,7 +121,7 @@ one.
 ```bash
 C=configs/laptop.yaml
 .venv/bin/python -m dishcovery.cli --config $C build
-.venv/bin/python -m dishcovery.cli --config $C bench codecs
+.venv/bin/python -m dishcovery.cli --config $C bench codecs    # also: pruning, filter, hnsw, nrt, engine
 build/core/bench_hnsw --vectors work/laptop/corpus/embeddings.f32 --n 100000 --dim 384 --queries 500 --k 100 \
     --ef 100,200,400 --threads 6 --selectivity 0.1
 build/core/bench_ingest --docs work/laptop/corpus/docs.jsonl --schema configs/schema.json --seconds 3
