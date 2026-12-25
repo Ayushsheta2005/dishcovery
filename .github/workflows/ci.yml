@@ -3,6 +3,18 @@ on:
   push:
   pull_request:
 jobs:
+  sanitizers:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        option: [DC_SANITIZE, DC_TSAN]
+    steps:
+      - uses: actions/checkout@v4
+      - name: C++ unit tests under the sanitizer
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDC_NATIVE=OFF -DDC_BUILD_BENCH=OFF -D${{ matrix.option }}=ON
+          cmake --build build -j"$(nproc)" --target dishcovery_tests
+          ./build/core/dishcovery_tests
   test:
     runs-on: ubuntu-22.04
     steps:

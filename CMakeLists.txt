@@ -12,6 +12,7 @@ endif()
 
 option(DC_NATIVE "Compile with -march=native (disable for portable binaries)" ON)
 option(DC_SANITIZE "Build with AddressSanitizer + UBSan" OFF)
+option(DC_TSAN "Build with ThreadSanitizer" OFF)
 option(DC_BUILD_TESTS "Build unit tests" ON)
 option(DC_BUILD_BENCH "Build benchmarks" ON)
 

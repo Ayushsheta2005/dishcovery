@@ -17,6 +17,11 @@ if(DC_SANITIZE)
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+if(DC_TSAN)
+  list(APPEND DC_OPT -fsanitize=thread -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=thread)
+endif()
+
 file(GLOB_RECURSE DC_CORE_SRC CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cc)
 list(FILTER DC_CORE_SRC EXCLUDE REGEX ".*/src/tools/.*")

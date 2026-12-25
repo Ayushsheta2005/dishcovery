@@ -3,7 +3,7 @@ JOBS    ?= $(shell (nproc 2>/dev/null || sysctl -n hw.ncpu) )
 CONFIG  ?= configs/smoke.yaml
 DC       = $(PY) -m dishcovery.cli --config $(CONFIG)
 
-.PHONY: all venv build build-asan test test-cpp test-py smoke smoke-down full lint clean
+.PHONY: all venv build build-asan build-tsan test test-cpp test-py smoke smoke-down full lint clean
 
 all: build
 
@@ -23,6 +23,11 @@ build-asan:
 	cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DDC_SANITIZE=ON -DDC_BUILD_BENCH=OFF
 	cmake --build build-asan -j $(JOBS) --target dishcovery_tests
 	./build-asan/core/dishcovery_tests
+
+build-tsan:
+	cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDC_TSAN=ON -DDC_BUILD_BENCH=OFF
+	cmake --build build-tsan -j $(JOBS) --target dishcovery_tests
+	./build-tsan/core/dishcovery_tests
 
 test: test-cpp test-py
 
@@ -44,4 +49,4 @@ full: build
 	bash scripts/run_full.sh configs/yelp.yaml
 
 clean:
-	rm -rf build build-asan
+	rm -rf build build-asan build-tsan
