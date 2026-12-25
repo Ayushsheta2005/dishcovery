@@ -259,8 +259,8 @@ void Searcher::run_bm25(const index::Snapshot& snap, const SearchRequest& req,
     cum.assign(n, 0.0f);
     for (size_t i = 0; i < n; ++i) cum[i] = runs[i].ub + (i ? cum[i - 1] : 0.0f);
 
-    // Exhaustive scoring (no pruning) is the post-filter baseline.
-    auto theta = [&]() -> float { return post_filter ? -INFINITY : top.threshold(); };
+    // Only documents that pass the filter enter `top`, so its threshold is safe in every mode.
+    auto theta = [&]() -> float { return req.prune ? top.threshold() : -INFINITY; };
     size_t fe = 0;  // clauses [0, fe) are non-essential
     auto update_fe = [&] {
       float t = theta();
@@ -641,9 +641,7 @@ FeatureResponse Searcher::features(const index::Snapshot& snap, const FeatureReq
       row[idx_misc + 0] = seg.type_code(d) == index::kTypeDish;
       if (!std::isnan(req.user_lat)) {
         row[idx_misc + 1] = static_cast<float>(geo::haversine_km(req.user_lat, req.user_lon, seg.lat(d), seg.lon(d)));
-        size_t nv = 0;
-        const float* poly = seg.polygon(d, &nv);
-        row[idx_misc + 2] = poly ? geo::point_in_polygon(req.user_lat, req.user_lon, poly, nv) : 0.0f;
+        row[idx_misc + 2] = delivers_to(seg, d, req.user_lat, req.user_lon);
       }
       row[idx_misc + 3] = req.slot >= 0 ? index::hours_open(seg.hours(d), req.slot) : 1.0f;
       const uint8_t* meal = seg.meal(d);

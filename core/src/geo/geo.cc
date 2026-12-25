@@ -78,8 +78,7 @@ double edge_length_km(int res) {
   return km;
 }
 
-std::vector<uint64_t> polygon_cover(const float* v, size_t n, int res, double anchor_lat, double anchor_lon,
-                                    bool compact) {
+std::vector<uint64_t> polygon_cover(const float* v, size_t n, int res, bool compact) {
   std::vector<uint64_t> cells;
   if (n >= 3) {
     std::vector<LatLng> verts(n);
@@ -97,9 +96,22 @@ std::vector<uint64_t> polygon_cover(const float* v, size_t n, int res, double an
           if (c) cells.push_back(c);
     }
   }
-  if (!std::isnan(anchor_lat)) {
-    uint64_t a = cell_of(anchor_lat, anchor_lon, res);
-    if (a) cells.push_back(a);
+  // polygonToCells() returns cells whose *centre* is inside. Add those the outline
+  // passes through: walk it in steps of half a cell edge and take each point's cell
+  // with its neighbours, so a corner clipped between two steps is included too.
+  const double step_km = 0.5 * edge_length_km(res);
+  for (size_t i = 0; i < n; ++i) {
+    const size_t j = (i + 1) % n;
+    const double la = v[2 * i], lo = v[2 * i + 1], lb = v[2 * j], lp = v[2 * j + 1];
+    const int steps = 1 + static_cast<int>(haversine_km(la, lo, lb, lp) / step_km);
+    uint64_t last = 0;
+    for (int s = 0; s < steps; ++s) {
+      const double t = static_cast<double>(s) / steps;
+      const uint64_t c = cell_of(la + t * (lb - la), lo + t * (lp - lo), res);
+      if (!c || c == last) continue;
+      last = c;
+      for (uint64_t near : grid_disk(c, 1)) cells.push_back(near);
+    }
   }
   std::sort(cells.begin(), cells.end());
   cells.erase(std::unique(cells.begin(), cells.end()), cells.end());
@@ -116,12 +128,18 @@ std::vector<uint64_t> polygon_cover(const float* v, size_t n, int res, double an
 std::vector<uint64_t> disk_cells(double lat, double lon, double radius_km, int res) {
   uint64_t center = cell_of(lat, lon, res);
   if (!center) return {};
-  // Hex centres in ring k are ~k * sqrt(3) * edge apart; +1 ring covers the
-  // boundary cells that intersect the disk.
-  double step = std::sqrt(3.0) * edge_length_km(res);
-  int k = static_cast<int>(std::ceil(radius_km / std::max(step, 1e-6))) + 1;
-  k = std::min(k, 200);
-  return grid_disk(center, k);
+  // The union of rings 0..k is a hexagon. Its corners are k * sqrt(3) * edge from the
+  // centre but its flat sides only k * 1.5 * edge, so the sides decide k. H3 cells are
+  // not all the same size either: measure this one, and keep 15% in hand because cells
+  // shrink across a wide disk. The extra ring covers a user at the edge of their cell.
+  CellBoundary b;
+  double edge = edge_length_km(res);
+  if (cellToBoundary(center, &b) == E_SUCCESS)
+    for (int i = 0; i < b.numVerts; ++i)
+      edge = std::min(edge, greatCircleDistanceKm(&b.verts[i], &b.verts[(i + 1) % b.numVerts]));
+  const double rings = radius_km / std::max(0.85 * 1.5 * edge, 1e-6);
+  if (rings > kMaxDiskRings) return {};
+  return grid_disk(center, static_cast<int>(std::ceil(rings)) + 1);
 }
 
 }  // namespace dc::geo

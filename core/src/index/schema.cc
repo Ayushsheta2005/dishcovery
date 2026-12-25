@@ -115,7 +115,7 @@ int Schema::numeric_field(std::string_view name) const {
 
 uint64_t Schema::fingerprint() const {
   // Only structural properties: changing a weight must not invalidate an index.
-  std::string sig;
+  std::string sig = "format2;";  // bump when the files of a segment change meaning
   for (auto& f : text_fields) sig += f.name + "|" + f.source + "|" + f.analyzer + "|" + (f.positions ? "p" : "") + ";";
   for (auto& f : keyword_fields) sig += f.name + "|" + f.source + ";";
   for (auto& f : numeric_fields) sig += f.name + "|" + f.source + ";";

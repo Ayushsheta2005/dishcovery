@@ -76,8 +76,8 @@ int main(int argc, char** argv) {
     for (auto& d : docs) {
       if (!d.restaurant || d.poly.size() < 6) continue;
       if (++sampled > 20000) break;  // covers are expensive at fine resolutions
-      auto raw = geo::polygon_cover(d.poly.data(), d.poly.size() / 2, res, d.lat, d.lon, false);
-      auto cmp = geo::polygon_cover(d.poly.data(), d.poly.size() / 2, res, d.lat, d.lon, true);
+      auto raw = geo::polygon_cover(d.poly.data(), d.poly.size() / 2, res, false);
+      auto cmp = geo::polygon_cover(d.poly.data(), d.poly.size() / 2, res, true);
       cover_raw.push_back(raw.size());
       cover_compact.push_back(cmp.size());
       for (uint64_t c : cmp) ++cover_counts[c];

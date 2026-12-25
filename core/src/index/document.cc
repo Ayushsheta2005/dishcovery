@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "analysis/analyzer.h"
+#include "geo/geo.h"
 #include "util/base64.h"
 #include "util/common.h"
 #include "vector/distance.h"
@@ -109,6 +110,13 @@ Document parse_document(const json& j, const Schema& schema, const float* vector
       }
     }
   }
+
+  // A zone the size of a continent would cover millions of cells while writers wait.
+  if (int rf = schema.numeric_field("delivery_radius_km"); rf >= 0)
+    DC_CHECK(d.numerics[rf] <= kMaxDeliveryKm, "delivery_radius_km is over " + std::to_string(kMaxDeliveryKm));
+  for (size_t i = 0; i + 1 < d.polygon.size(); i += 2)
+    DC_CHECK(geo::haversine_km(d.polygon[0], d.polygon[1], d.polygon[i], d.polygon[i + 1]) <= 2 * kMaxDeliveryKm,
+             "delivery_polygon is too large or not a valid outline");
 
   if (schema.vector_dim > 0) {
     if (vector) {

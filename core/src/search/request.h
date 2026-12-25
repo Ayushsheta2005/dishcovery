@@ -50,8 +50,8 @@ struct FilterSpec {
   bool empty() const {
     return terms.empty() && exclude.empty() && ranges.empty() && open_slot < 0 && geo.mode == GeoFilter::Mode::kNone;
   }
-  // Canonical string used as the filter-cache key. Geo coordinates are
-  // quantised to the H3 cell so nearby users share cache entries.
+  // Canonical string used as the filter-cache key; distinct filters have distinct
+  // keys, except that delivery filters of one H3 cell share their candidates.
   std::string cache_key(const index::Schema& schema) const;
 };
 
@@ -60,6 +60,7 @@ struct SearchRequest {
   std::vector<float> field_weights;  // per text field; empty = schema weights
   FilterSpec filter;
   FilterMode filter_mode = FilterMode::kFilterAware;
+  bool prune = true;                 // false scores every match: the baseline MaxScore is measured against
   uint32_t oversample = 10;          // post_filter_topk: retrieve k*oversample, then filter
 
   bool bm25 = true;

@@ -68,9 +68,10 @@ DocId SegmentBuilder::add(const Document& doc) {
     if (zone.size() < 6) {
       int rf = schema_.numeric_field("delivery_radius_km");
       double radius = rf >= 0 ? doc.numerics[rf] : 5.0;
-      zone = geo::circle_polygon(doc.lat, doc.lon, radius > 0 ? radius : 5.0);
+      // 3% larger, so the 16-gon contains the circle that delivers_to() tests.
+      zone = geo::circle_polygon(doc.lat, doc.lon, 1.03 * (radius > 0 ? radius : kDefaultDeliveryKm));
     }
-    for (uint64_t c : geo::polygon_cover(zone.data(), zone.size() / 2, schema_.geo.cover_res, doc.lat, doc.lon))
+    for (uint64_t c : geo::polygon_cover(zone.data(), zone.size() / 2, schema_.geo.cover_res))
       cover_docs_[c].push_back(d);
     uint64_t pc = geo::cell_of(doc.lat, doc.lon, schema_.geo.point_res);
     if (pc) point_docs_[pc].push_back(d);

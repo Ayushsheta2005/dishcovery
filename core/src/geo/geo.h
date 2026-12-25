@@ -1,10 +1,10 @@
 // Geospatial helpers: great-circle distance, point-in-polygon, and H3 wrappers.
 //
-// Delivery zones are indexed as *compacted* H3 cover sets: a polygon is filled
-// at `cover_res`, then compacted (7 complete children -> parent), so a 5 km
-// zone costs ~10-20 cells instead of ~100. A query for "who delivers to me"
-// looks up the user's cell and all its ancestors — at most cover_res+1
-// bitmap lookups, unioned.
+// Delivery zones are indexed as *compacted* H3 covers: every cell the polygon
+// touches at `cover_res`, compacted (7 complete children -> parent). A query for
+// "who delivers to me" looks up the user's cell and all its ancestors — at most
+// cover_res+1 bitmap lookups, unioned — which yields candidates: a cell can lie
+// partly outside the zone, so the filter then tests the polygon itself.
 #pragma once
 
 #include <cstdint>
@@ -28,12 +28,12 @@ int resolution_of(uint64_t cell);
 std::vector<uint64_t> grid_disk(uint64_t cell, int k);
 double edge_length_km(int res);
 
-// Compacted H3 cover of a polygon (interleaved lat/lon). Always contains the
-// cell of (anchor_lat, anchor_lon) so tiny zones are never empty.
-std::vector<uint64_t> polygon_cover(const float* latlon, size_t num_vertices, int res, double anchor_lat,
-                                    double anchor_lon, bool compact = true);
+// H3 cells that together contain a polygon (interleaved lat/lon). A superset: it
+// never misses a cell the polygon touches and may include some it only comes near.
+std::vector<uint64_t> polygon_cover(const float* latlon, size_t num_vertices, int res, bool compact = true);
 
 // Cells whose union covers a disk of radius_km around (lat, lon) at `res`.
+inline constexpr int kMaxDiskRings = 200;
 std::vector<uint64_t> disk_cells(double lat, double lon, double radius_km, int res);
 
 }  // namespace dc::geo

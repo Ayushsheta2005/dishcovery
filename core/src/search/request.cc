@@ -28,13 +28,15 @@ FilterMode filter_mode_from_name(const std::string& s) {
 
 std::string FilterSpec::cache_key(const index::Schema& schema) const {
   std::ostringstream os;
+  os.precision(17);  // tells any two doubles apart
+  auto put = [&](const std::string& v) { os << v.size() << ":" << v << ","; };  // values may contain separators
   auto sorted_terms = terms;
   std::sort(sorted_terms.begin(), sorted_terms.end());
   for (auto& [f, vals] : sorted_terms) {
     auto v = vals;
     std::sort(v.begin(), v.end());
     os << "t" << f << "=";
-    for (auto& x : v) os << x << ",";
+    for (auto& x : v) put(x);
     os << ";";
   }
   auto sorted_ex = exclude;
@@ -43,7 +45,7 @@ std::string FilterSpec::cache_key(const index::Schema& schema) const {
     auto v = vals;
     std::sort(v.begin(), v.end());
     os << "x" << f << "=";
-    for (auto& x : v) os << x << ",";
+    for (auto& x : v) put(x);
     os << ";";
   }
   for (auto& r : ranges) os << "r" << r.field << "=" << r.lo << ":" << r.hi << ";";
@@ -153,6 +155,7 @@ SearchRequest SearchRequest::from_json(const json& j, const index::Schema& schem
   r.filter = parse_filter(j.value("filter", json::object()), schema);
   r.filter_mode = filter_mode_from_name(j.value("filter_mode", std::string("filter_aware")));
   r.oversample = j.value("oversample", 10u);
+  r.prune = j.value("prune", true);
   const json paths = j.value("paths", json::object());
   if (paths.contains("bm25")) {
     r.bm25 = paths["bm25"].value("enabled", true);

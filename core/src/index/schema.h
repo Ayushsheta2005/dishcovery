@@ -41,6 +41,8 @@ struct Bm25Params {
 };
 
 // Reserved filter-dictionary field ids for geo keys (keyword fields use 0..N-1).
+inline constexpr double kDefaultDeliveryKm = 5.0;  // documents with neither polygon nor radius
+inline constexpr int kMaxDeliveryKm = 200;         // larger zones are rejected at indexing
 inline constexpr uint8_t kGeoCoverField = 250;
 inline constexpr uint8_t kGeoPointField = 251;
 
