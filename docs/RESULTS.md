@@ -6,6 +6,28 @@ to 10), so read the times as indicative.
 with all-MiniLM-L6-v2, 384 dimensions, in 2 shards. Synthetic menus repeat dishes and words, which flatters compression
 and the vector index. Expect smaller gains on real data.
 
+## Ranking quality
+
+On [WANDS](https://github.com/wayfair/WANDS), not on food: 42,994 Wayfair products, 480 real queries and 233,448
+judgements made by people. One query has no relevant product and is left out. All methods search the same index, built
+with all-MiniLM-L6-v2 embeddings. ± is half of a 95% bootstrap interval over queries.
+
+| Method | NDCG@10 | MRR | Recall@100 | Top 10 judged |
+|---|---|---|---|---|
+| Vector | 0.662 ± 0.028 | 0.636 | 0.581 | 81% |
+| BM25, weighted fields | 0.723 ± 0.027 | 0.691 | 0.634 | 91% |
+| Hybrid: both, fused by rank | 0.737 ± 0.025 | 0.709 | 0.651 | 90% |
+| Hybrid + LambdaMART | **0.761 ± 0.025** | 0.739 | 0.674 | 92% |
+
+- LambdaMART beats BM25 by 0.038 (95% interval 0.025 to 0.051) and hybrid by 0.024 (0.015 to 0.033), both p < 0.001 in a
+  paired randomization test. Hybrid beats BM25 by only 0.014 (p = 0.03, corrected for three comparisons).
+- LambdaMART is the NumPy version with fixed settings, scored by 5-fold cross-validation over queries. Two other splits
+  gave 0.764 and 0.766.
+- Control: trained on judgements shuffled within each query, it drops to 0.653, so the gain comes from the judgements.
+- Products nobody judged count as irrelevant, which hurts vector search most. Skipping them instead gives 0.758, 0.765,
+  0.786 and 0.802, in the order of the table.
+- Query understanding, delivery areas and opening hours play no part here, and Elasticsearch was not run.
+
 ## Index size
 
 One shard, 259,503 documents, merged to one segment and built once per codec.
@@ -128,8 +150,7 @@ one.
 ## Not measured
 
 - Hedging and the result cache on an undisturbed machine, and whole-system latency with several gateway processes.
-- Ranking quality. The evaluation on the public WANDS judgements is written (`dishcovery/experiments/wands.py`) but has
-  not been run, and the 50 food queries have not been graded by hand.
+- Ranking quality on food: the 50 food queries have not been graded by hand.
 - Anything on real Yelp data, at 10M documents, or against Elasticsearch.
 
 ## Reproducing
@@ -140,5 +161,6 @@ C=configs/laptop.yaml
 .venv/bin/python -m dishcovery.cli --config $C bench codecs    # also: pruning, filter, hnsw, nrt, engine, load
 build/core/bench_hnsw --vectors work/laptop/corpus/embeddings.f32 --n 100000 --dim 384 --queries 500 --k 100 \
     --ef 100,200,400 --threads 6 --selectivity 0.1
+.venv/bin/python -m dishcovery.experiments.wands --data data/raw/wands    # see EVALUATION.md for the files
 build/core/bench_ingest --docs work/laptop/corpus/docs.jsonl --schema configs/schema.json --seconds 3
 ```

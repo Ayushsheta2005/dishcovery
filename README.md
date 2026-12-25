@@ -20,11 +20,21 @@ and are open, matched by words and by meaning, and then ranked. This project imp
 |---|---|
 | Engine, query understanding, ranking, serving | Implemented, 118 C++ and 44 Python tests passing |
 | Index size, vector recall, pruning, durable writes, latency under load | Measured on a laptop, see [Results](#results) |
-| Ranking quality, including against Elasticsearch | **Not measured yet**: the evaluation on public human judgements is written but has not been run |
+| Ranking quality | Measured on a public product-search dataset with human judgements; **not measured on food** |
+| Comparison with Elasticsearch | **Not run yet** |
 
 ## Results
 
-Measured on an Apple M5 laptop with 16 GB of memory, on 522,012 **synthetic** dishes and restaurants. Synthetic menus
+**Ranking**, NDCG@10 on 479 real product searches from [WANDS](https://github.com/wayfair/WANDS) (furniture and home
+goods), judged by people:
+
+| Vector | BM25 | Hybrid | Hybrid + LambdaMART |
+|---|---|---|---|
+| 0.662 | 0.723 | 0.737 | **0.761** |
+
+LambdaMART is cross-validated over queries; its gain over BM25 and over hybrid is significant (p < 0.001).
+
+**Speed and size.** Measured on an Apple M5 laptop with 16 GB of memory, on 522,012 **synthetic** dishes and restaurants. Synthetic menus
 repeat dishes and words more than real ones do, which flatters compression and the vector index.
 [docs/RESULTS.md](docs/RESULTS.md) has the method and every table.
 
@@ -198,7 +208,8 @@ any report computed from them is marked as diagnostic. [docs/EVALUATION.md](docs
 
 ## Limitations
 
-- **Few recorded results.** No ranking quality and nothing at 10M documents yet.
+- **Few recorded results.** No ranking quality on food, no Elasticsearch comparison and nothing at 10M documents
+  yet.
 - **One gateway process is slow.** Query embedding and ranking run in Python; the engine handles far more than the
   gateway can send it.
 - **Partly synthetic data, even with Yelp.** Yelp has no menus or delivery areas, so dishes, prices and delivery

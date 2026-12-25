@@ -13,7 +13,7 @@ high NDCG on it only says that the model copied it.
 ## WANDS
 
 ```bash
-# product.csv, query.csv and label.csv (19 MB, MIT) from github.com/wayfair/WANDS/tree/main/dataset
+# product.csv, query.csv and label.csv (96 MB, MIT) from github.com/wayfair/WANDS/tree/main/dataset
 python -m dishcovery.experiments.wands --data data/raw/wands
 ```
 
