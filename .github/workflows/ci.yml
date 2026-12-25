@@ -10,9 +10,9 @@ jobs:
       matrix:
         include:
           - option: DC_SANITIZE
-            cxx: g++
+            gcc: 11
           - option: DC_TSAN
-            cxx: g++-12   # GCC 11's TSan does not know pthread_cond_clockwait (condition_variable::wait_for)
+            gcc: 12   # GCC 11's TSan does not know pthread_cond_clockwait (condition_variable::wait_for)
     steps:
       - uses: actions/checkout@v4
       - name: C++ unit tests under the sanitizer
@@ -20,8 +20,9 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0   # one test leaks an index on purpose, to simulate a crash
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDC_NATIVE=OFF -DDC_BUILD_BENCH=OFF \
-            -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -D${{ matrix.option }}=ON
+            -DCMAKE_C_COMPILER=gcc-${{ matrix.gcc }} -DCMAKE_CXX_COMPILER=g++-${{ matrix.gcc }} -D${{ matrix.option }}=ON
           cmake --build build -j"$(nproc)" --target dishcovery_tests
+          ldd build/core/dishcovery_tests | grep -E "asan|tsan"   # which runtime is really used
           ./build/core/dishcovery_tests
   test:
     runs-on: ubuntu-22.04
