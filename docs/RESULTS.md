@@ -89,6 +89,24 @@ answers. Client and shards share the laptop. Latency counts from the planned sen
 This leaves out query understanding, embedding the query, the feature phase and ranking, so it is not the latency a user
 would see.
 
+## Whole system under load
+
+The same open-loop arrivals, 20 seconds per rate, through one Python gateway process: query understanding, MiniLM on the
+CPU, both shard phases, LambdaMART (the NumPy version, not LightGBM) and diversification, with every cache bypassed.
+**Rough numbers:** unrelated programs used 2 to 3 cores in run A and most of the processor in run B.
+
+| Queries per second | Run A p50 / p99 | Run B p50 / p99 |
+|---|---|---|
+| 5 | 44 ms / 102 ms | 44 ms / 135 ms |
+| 10 | 58 ms / 412 ms | 89 ms / 2.2 s |
+| 20 | 135 ms / 627 ms | 58 ms / 2.5 s |
+| 40 | 1.7 s / 3.4 s | 51 ms / timeouts, 10 failed requests |
+
+The gateway is the bottleneck, not the engine. In run A at 40 queries per second the median time inside a shard was
+1.8 ms, while the gateway waited 721 ms for the answer: its single event loop was busy. Embedding the query (about 8 ms)
+runs on that loop. More gateway processes (`gateway_workers`, Linux) or a separate embedding service are the next step;
+neither has been measured. An earlier run, on a laptop that was swapping, timed out from 10 queries per second.
+
 ## Time until a write is searchable
 
 Visible on all replicas after 186 ms at the median, 197 ms at p95 and 261 ms at worst, with a refresh every 200 ms.
@@ -109,9 +127,7 @@ one.
 
 ## Not measured
 
-- End-to-end latency through the Python gateway, hedging and the result cache. One run was made and is not reported as a
-  result: requests timed out from 10 queries per second upwards while the laptop was low on memory, and the cause has not
-  been established.
+- Hedging and the result cache on an undisturbed machine, and whole-system latency with several gateway processes.
 - Ranking quality. The evaluation on the public WANDS judgements is written (`dishcovery/experiments/wands.py`) but has
   not been run, and the 50 food queries have not been graded by hand.
 - Anything on real Yelp data, at 10M documents, or against Elasticsearch.
@@ -121,7 +137,7 @@ one.
 ```bash
 C=configs/laptop.yaml
 .venv/bin/python -m dishcovery.cli --config $C build
-.venv/bin/python -m dishcovery.cli --config $C bench codecs    # also: pruning, filter, hnsw, nrt, engine
+.venv/bin/python -m dishcovery.cli --config $C bench codecs    # also: pruning, filter, hnsw, nrt, engine, load
 build/core/bench_hnsw --vectors work/laptop/corpus/embeddings.f32 --n 100000 --dim 384 --queries 500 --k 100 \
     --ef 100,200,400 --threads 6 --selectivity 0.1
 build/core/bench_ingest --docs work/laptop/corpus/docs.jsonl --schema configs/schema.json --seconds 3

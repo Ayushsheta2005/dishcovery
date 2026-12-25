@@ -18,9 +18,8 @@ and are open, matched by words and by meaning, and then ranked. This project imp
 
 | Part | State |
 |---|---|
-| Engine, query understanding, ranking, serving | Implemented, 118 C++ and 43 Python tests passing |
-| Index size, vector recall, pruning, durable writes, engine under load | Measured on a laptop, see [Results](#results) |
-| End-to-end latency under load, with ranking | **Not measured reliably yet** |
+| Engine, query understanding, ranking, serving | Implemented, 118 C++ and 44 Python tests passing |
+| Index size, vector recall, pruning, durable writes, latency under load | Measured on a laptop, see [Results](#results) |
 | Ranking quality, including against Elasticsearch | **Not measured yet**: the evaluation on public human judgements is written but has not been run |
 
 ## Results
@@ -35,6 +34,7 @@ repeat dishes and words more than real ones do, which flatters compression and t
 | Vector search, recall@100 at `ef` 100 | 0.9985 at a mean of 0.15 ms (100,000 MiniLM vectors, one thread) |
 | The same with a filter that keeps 10% of documents | 0.9973 at a mean of 0.29 ms |
 | Engine under open-loop load: BM25, vector and location search on 2 shards | p50 6.2 ms, p99 38 ms at 400 queries per second; saturated at 800 |
+| Whole system with ranking, one Python gateway process | p50 44 ms, p99 about 100 to 135 ms at 5 queries per second; the gateway is the limit from 10 to 20 up |
 | MaxScore against scoring every match, top 10, median | 0.29 ms against 0.71 ms |
 | New document searchable | p50 186 ms, p95 197 ms (refresh every 200 ms) |
 | Durable writes (each acknowledged after the disk sync) | 292 per second with one writer, 1,342 with 32 writers sharing syncs |
@@ -97,7 +97,7 @@ nlohmann/json and cpp-httplib from GitHub.
 ```bash
 git clone https://github.com/Ayushsheta2005/dishcovery && cd dishcovery
 make venv build     # virtualenv in .venv, engine in build/
-make test           # 118 C++ and 43 Python tests
+make test           # 118 C++ and 44 Python tests
 make smoke          # synthetic data, index, 2 shards x 2 replicas, training, evaluation, benchmarks
 ```
 
@@ -198,7 +198,9 @@ any report computed from them is marked as diagnostic. [docs/EVALUATION.md](docs
 
 ## Limitations
 
-- **Few recorded results.** No reliable end-to-end latency, no ranking quality and nothing at 10M documents yet.
+- **Few recorded results.** No ranking quality and nothing at 10M documents yet.
+- **One gateway process is slow.** Query embedding and ranking run in Python; the engine handles far more than the
+  gateway can send it.
 - **Partly synthetic data, even with Yelp.** Yelp has no menus or delivery areas, so dishes, prices and delivery
   polygons are generated from the restaurant's categories, reviews and surroundings. The 10M corpus is the Yelp corpus
   cloned into shifted cities. Click history is simulated.
