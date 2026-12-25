@@ -78,7 +78,7 @@ def load_components(cfg: Config):
     if os.path.exists(os.path.join(cfg.qu_dir, "lexicon", "vocab.tsv")):
         from dishcovery.qu.pipeline import QueryUnderstanding
         qu = QueryUnderstanding.load(cfg.qu_dir)
-    enc = load_encoder(cfg["embedding"]["model"], cfg["embedding"]["dim"], cfg["embedding"].get("device"))
+    enc = load_encoder(cfg["embedding"]["model"], cfg["embedding"]["dim"], cfg["embedding"].get("query_device") or cfg["embedding"].get("device"))
     model_path = cfg.path("ltr", "model.pkl")
     ltr = LTRModel.load(model_path) if os.path.exists(model_path) else None
     beh = BehaviorStore.maybe_load(cfg.path("clicks", "history.jsonl"))

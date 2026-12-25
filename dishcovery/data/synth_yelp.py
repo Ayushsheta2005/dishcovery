@@ -159,7 +159,7 @@ def generate_synthetic_yelp(out_dir: str, n_businesses: int, seed: int = 0,
                 tier = rng.choices([1, 2, 3, 4], [0.3, 0.45, 0.2, 0.05])[0]
             stars = min(5.0, max(1.0, round(rng.gauss(3.8, 0.6) * 2) / 2))
             review_count = int(math.exp(rng.gauss(3.6, 1.1))) + 3
-            biz = {"business_id": bid, "name": name, "address": f"{rng.randint(1, 9999)} {rng.choice(['Main', 'Oak', 'Market', 'Walnut', 'Pine', 'Broad'])} St",
+            biz = {"business_id": bid, "source": "synthetic", "name": name, "address": f"{rng.randint(1, 9999)} {rng.choice(['Main', 'Oak', 'Market', 'Walnut', 'Pine', 'Broad'])} St",
                    "city": m.city, "state": m.state, "postal_code": f"{rng.randint(10000, 99999)}",
                    "latitude": round(lat, 7), "longitude": round(lon, 7), "stars": stars,
                    "review_count": review_count, "is_open": 1 if rng.random() > 0.05 else 0,

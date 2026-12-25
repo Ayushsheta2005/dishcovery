@@ -1,0 +1,34 @@
+# The measured configuration: ~520K synthetic dishes and restaurants with MiniLM
+# embeddings on one laptop (Apple M5, 16 GB). See docs/RESULTS.md.
+name: laptop
+seed: 0
+work_dir: work/laptop
+data:
+  source: synthetic
+  n_synthetic: 30000
+  raw_dir: work/laptop/raw
+embedding:
+  model: sentence-transformers/all-MiniLM-L6-v2
+  dim: 384
+  batch_size: 512
+  query_device: cpu        # one short query is 4x faster here than on the GPU
+index:
+  shards: 2
+  replicas: 2
+  segment_docs: 150000
+  max_segments: 2
+  threads: 4
+serving:
+  shard_base_port: 7101
+  suggest_port: 7099
+  gateway_port: 8090
+  shard_threads: 32
+  filter_cache_mb: 128
+  postings_cache_mb: 128
+broker:
+  conns_per_shard: 16
+ranking:
+  train_queries: 2000
+loadtest:
+  qps: [5, 10, 20, 40, 80]
+  duration_s: 30
