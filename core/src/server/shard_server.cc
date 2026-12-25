@@ -13,6 +13,20 @@ namespace dc::server {
 
 namespace {
 
+struct BadRequest : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// Runs code that only interprets client input; whatever it throws is a 400.
+template <class F>
+auto from_client(F&& f) {
+  try {
+    return f();
+  } catch (const std::exception& e) {
+    throw BadRequest(e.what());
+  }
+}
+
 void reply_json(httplib::Response& res, std::string body, int status = 200) {
   res.status = status;
   res.set_content(std::move(body), "application/json");
@@ -38,32 +52,10 @@ void write_path(JsonWriter& w, const char* name, const search::PathResult& p) {
 }  // namespace
 
 ShardServer::ShardServer(index::ShardIndex& idx, search::Searcher& searcher, ShardServerOptions opt)
-    : idx_(idx), searcher_(searcher), opt_(std::move(opt)), http_(std::make_unique<httplib::Server>()) {}
+    : idx_(idx), searcher_(searcher), opt_(std::move(opt)), http_(std::make_unique<httplib::Server>()),
+      contexts_(uint64_t(opt_.ctx_ttl_ms) * 1000000ull, opt_.max_contexts, static_cast<uint64_t>(wall_ms()) << 20) {}
 
 ShardServer::~ShardServer() = default;
-
-uint64_t ShardServer::put_context(std::shared_ptr<const index::Snapshot> snap) {
-  uint64_t id = next_ctx_.fetch_add(1);
-  uint64_t now = now_ns();
-  std::lock_guard<std::mutex> lk(ctx_mu_);
-  if (contexts_.size() >= opt_.max_contexts) {
-    for (auto it = contexts_.begin(); it != contexts_.end();) {
-      if (it->second.expires_ns < now) it = contexts_.erase(it);
-      else ++it;
-    }
-    // Still full: drop arbitrary entries (oldest ids are most likely stale).
-    while (contexts_.size() >= opt_.max_contexts) contexts_.erase(contexts_.begin());
-  }
-  contexts_[id] = {std::move(snap), now + uint64_t(opt_.ctx_ttl_ms) * 1000000ull};
-  return id;
-}
-
-std::shared_ptr<const index::Snapshot> ShardServer::get_context(uint64_t id) {
-  std::lock_guard<std::mutex> lk(ctx_mu_);
-  auto it = contexts_.find(id);
-  if (it == contexts_.end() || it->second.expires_ns < now_ns()) return nullptr;
-  return it->second.snap;
-}
 
 void ShardServer::retire_dropped_segments(const index::Snapshot& snap) {
   std::lock_guard<std::mutex> lk(retire_mu_);
@@ -107,16 +99,21 @@ void ShardServer::run() {
   svr.set_exception_handler([this](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
     errors_.fetch_add(1);
     std::string msg = "internal error";
+    int status = 500;
     try {
       if (ep) std::rethrow_exception(ep);
+    } catch (const BadRequest& e) {  // the caller's mistake: the broker must not count it as a sick replica
+      msg = e.what();
+      status = 400;
     } catch (const std::exception& e) {
       msg = e.what();
     } catch (...) {
     }
-    reply_error(res, 500, msg);
+    reply_error(res, status, msg);
   });
 
   svr.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
+    contexts_.size(now_ns());  // polled every second, so an idle shard releases old snapshots too
     auto snap = idx_.snapshot();
     JsonWriter w;
     w.begin_object()
@@ -133,13 +130,12 @@ void ShardServer::run() {
   svr.Post("/search", [this](const httplib::Request& req, httplib::Response& res) {
     Stopwatch sw;
     if (!maybe_inject_fault()) return reply_error(res, 503, "injected fault");
-    json j = json::parse(req.body);
-    auto sreq = search::SearchRequest::from_json(j, idx_.schema());
+    auto sreq = from_client([&] { return search::SearchRequest::from_json(json::parse(req.body), idx_.schema()); });
     auto snap = idx_.snapshot();
     retire_dropped_segments(*snap);
     uint64_t parse_us = sw.elapsed_us();
     auto r = searcher_.search(*snap, sreq);
-    uint64_t ctx = put_context(snap);
+    uint64_t ctx = contexts_.put(snap, now_ns());
     JsonWriter w(64 * 1024);
     w.begin_object()
         .kv("shard", opt_.shard_id)
@@ -177,13 +173,15 @@ void ShardServer::run() {
   svr.Post("/features", [this](const httplib::Request& req, httplib::Response& res) {
     Stopwatch sw;
     if (!maybe_inject_fault()) return reply_error(res, 503, "injected fault");
-    json j = json::parse(req.body);
-    auto snap = get_context(j.at("ctx").get<uint64_t>());
+    auto [ctx, freq] = from_client([&] {
+      json j = json::parse(req.body);
+      return std::make_pair(j.at("ctx").get<uint64_t>(), search::FeatureRequest::from_json(j, idx_.schema()));
+    });
+    auto snap = contexts_.get(ctx, now_ns());
     if (!snap) {
       ctx_misses_.fetch_add(1);
       return reply_error(res, 410, "search context expired");
     }
-    auto freq = search::FeatureRequest::from_json(j, idx_.schema());
     auto fr = searcher_.features(*snap, freq);
     JsonWriter w(256 * 1024);
     w.begin_object().kv("shard", opt_.shard_id);
@@ -218,32 +216,36 @@ void ShardServer::run() {
 
   svr.Post("/index", [this](const httplib::Request& req, httplib::Response& res) {
     Stopwatch sw;
-    size_t added = 0;
-    auto add_one = [&](const json& d) {
-      idx_.add(index::parse_document(d, idx_.schema()), d.dump());
-      ++added;
-    };
-    const std::string& body = req.body;
-    size_t first = body.find_first_not_of(" \t\r\n");
-    if (first != std::string::npos && body[first] == '[') {
-      for (const auto& d : json::parse(body)) add_one(d);
-    } else {
-      std::istringstream in(body);
-      std::string line;
-      while (std::getline(in, line))
-        if (line.find_first_not_of(" \t\r") != std::string::npos) add_one(json::parse(line));
-    }
+    // Parse everything before adding anything: a bad document rejects the whole batch.
+    std::vector<std::pair<index::Document, std::string>> batch;
+    auto add_one = [&](const json& d) { batch.emplace_back(index::parse_document(d, idx_.schema()), d.dump()); };
+    from_client([&] {
+      const std::string& body = req.body;
+      size_t first = body.find_first_not_of(" \t\r\n");
+      if (first != std::string::npos && body[first] == '[') {
+        for (const auto& d : json::parse(body)) add_one(d);
+      } else {
+        std::istringstream in(body);
+        std::string line;
+        while (std::getline(in, line))
+          if (line.find_first_not_of(" \t\r") != std::string::npos) add_one(json::parse(line));
+      }
+      return true;
+    });
+    for (auto& [doc, raw] : batch) idx_.add(std::move(doc), raw);
+    idx_.sync();  // acknowledge only what a crash or power cut cannot take back
     if (req.has_param("refresh") && req.get_param_value("refresh") == "true") idx_.refresh();
     index_us_.record(sw.elapsed_us());
     JsonWriter w;
-    w.begin_object().kv("added", static_cast<uint64_t>(added)).kv("generation", idx_.generation()).end_object();
+    w.begin_object().kv("added", static_cast<uint64_t>(batch.size())).kv("generation", idx_.generation()).end_object();
     reply_json(res, w.take());
   });
 
   svr.Post("/delete", [this](const httplib::Request& req, httplib::Response& res) {
-    json j = json::parse(req.body);
+    auto ids = from_client([&] { return json::parse(req.body).at("ids").get<std::vector<std::string>>(); });
     uint64_t n = 0;
-    for (const auto& id : j.at("ids")) n += idx_.remove(id.get<std::string>());
+    for (const auto& id : ids) n += idx_.remove(id);
+    idx_.sync();
     JsonWriter w;
     w.begin_object().kv("deleted", n).kv("generation", idx_.generation()).end_object();
     reply_json(res, w.take());
@@ -281,10 +283,7 @@ void ShardServer::run() {
                      {"feature_calls", feature_calls_.load()},
                      {"ctx_misses", ctx_misses_.load()},
                      {"errors", errors_.load()}};
-    {
-      std::lock_guard<std::mutex> lk(ctx_mu_);
-      j["contexts"] = contexts_.size();
-    }
+    j["contexts"] = contexts_.size(now_ns());
     reply_json(res, j.dump());
   });
 

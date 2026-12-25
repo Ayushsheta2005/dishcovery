@@ -11,7 +11,8 @@
 //
 // Phase-2 requests reference a point-in-time context created by phase 1, so
 // (segment, doc) addresses stay valid even if a refresh or merge lands in
-// between. Contexts expire after ctx_ttl_ms.
+// between. Contexts expire after ctx_ttl_ms; until then they keep the files of
+// merged-away segments on disk.
 #pragma once
 
 #include <atomic>
@@ -20,9 +21,9 @@
 #include <random>
 #include <set>
 #include <string>
-#include <unordered_map>
 
 #include "index/shard_index.h"
+#include "server/contexts.h"
 #include "search/searcher.h"
 #include "util/histogram.h"
 
@@ -38,7 +39,7 @@ struct ShardServerOptions {
   int threads = 64;  // cpp-httplib holds one thread per keep-alive connection
   uint32_t shard_id = 0;
   std::string replica = "r0";
-  uint32_t ctx_ttl_ms = 60000;
+  uint32_t ctx_ttl_ms = 10000;  // phase 2 follows phase 1 within the broker's timeout
   size_t max_contexts = 50000;
 };
 
@@ -50,12 +51,6 @@ class ShardServer {
   void stop();
 
  private:
-  struct Context {
-    std::shared_ptr<const index::Snapshot> snap;
-    uint64_t expires_ns;
-  };
-  uint64_t put_context(std::shared_ptr<const index::Snapshot> snap);
-  std::shared_ptr<const index::Snapshot> get_context(uint64_t id);
   void retire_dropped_segments(const index::Snapshot& snap);
   // Returns false (and the caller replies 503) when an injected fault fires.
   bool maybe_inject_fault();
@@ -65,9 +60,7 @@ class ShardServer {
   ShardServerOptions opt_;
   std::unique_ptr<httplib::Server> http_;
 
-  std::mutex ctx_mu_;
-  std::unordered_map<uint64_t, Context> contexts_;
-  std::atomic<uint64_t> next_ctx_{1};
+  Contexts<index::Snapshot> contexts_;
 
   std::mutex retire_mu_;
   uint64_t seen_generation_ = 0;

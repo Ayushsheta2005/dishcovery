@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
   if (a.has("help") || !a.has("index")) {
     std::cerr << "usage: dishcovery-shard --index DIR [--schema FILE] [--port 7001] [--shard-id 0]\n"
                  "         [--replica r0] [--threads 64] [--read-only] [--refresh-ms 200] [--flush-ms 5000]\n"
-                 "         [--merge-policy '{\"type\":\"tiered\"}'] [--codec pfor] [--no-wal]\n"
+                 "         [--merge-policy '{\"type\":\"tiered\"}'] [--codec pfor] [--no-wal] [--no-wal-sync]\n"
                  "         [--filter-cache-mb 256] [--postings-cache-mb 256] [--build-threads 2]\n";
     return 2;
   }
@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
     io.flush_ms = static_cast<uint32_t>(a.integer("flush-ms", 5000));
     io.codec = codec::codec_from_name(a.str("codec", "pfor"));
     io.wal = !a.flag("no-wal");
+    io.wal_sync = !a.flag("no-wal-sync");  // acknowledge from the page cache: faster, loses writes on power loss
     io.build_threads = static_cast<unsigned>(a.integer("build-threads", 2));
     if (a.has("merge-policy")) io.merge_policy = json::parse(a.str("merge-policy"));
     index::ShardIndex idx(a.required("index"), schema, io);
@@ -51,7 +52,7 @@ int main(int argc, char** argv) {
     opt.threads = static_cast<int>(a.integer("threads", 64));  // one per keep-alive connection
     opt.shard_id = static_cast<uint32_t>(a.integer("shard-id", 0));
     opt.replica = a.str("replica", "r0");
-    opt.ctx_ttl_ms = static_cast<uint32_t>(a.integer("ctx-ttl-ms", 60000));
+    opt.ctx_ttl_ms = static_cast<uint32_t>(a.integer("ctx-ttl-ms", 10000));
     server::ShardServer srv(idx, searcher, opt);
     g_server = &srv;
     std::signal(SIGINT, [](int) {
