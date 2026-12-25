@@ -12,6 +12,7 @@
 //
 // --vectors is a raw little-endian float32 matrix with one row per line of
 // --docs (row i = line i, before shard filtering).
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>

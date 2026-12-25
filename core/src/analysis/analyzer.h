@@ -10,6 +10,7 @@
 //   edge_ngram normalise, tokenise, prefixes of length [2, 15]   (prefix matching)
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>

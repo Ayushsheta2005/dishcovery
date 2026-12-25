@@ -3,6 +3,7 @@
 // every call can drop the expired ones from the front.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>

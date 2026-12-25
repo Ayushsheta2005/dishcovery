@@ -3,7 +3,9 @@
 // A "crash" is a copy of the index directory taken while the index is open.
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>

@@ -7,6 +7,7 @@
 // partly outside the zone, so the filter then tests the polygon itself.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 

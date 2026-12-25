@@ -1,6 +1,7 @@
 // Postings, skip lists, term dictionary, segments, merges and the NRT shard index.
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <random>
 #include <set>

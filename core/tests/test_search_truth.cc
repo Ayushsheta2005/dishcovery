@@ -2,6 +2,7 @@
 // filters, delivery zones and radius queries.
 #include <unistd.h>
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <functional>

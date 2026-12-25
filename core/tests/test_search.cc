@@ -1,4 +1,5 @@
 // End-to-end query execution checks against brute-force oracles.
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <random>
