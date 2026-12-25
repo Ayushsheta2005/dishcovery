@@ -75,7 +75,7 @@ std::shared_ptr<SegmentReader> SegmentReader::open(std::shared_ptr<SegmentStorag
   r->meta_ = SegmentMeta::from_json(
       json::parse(std::string_view(reinterpret_cast<const char*>(meta_span.data), meta_span.size)));
   DC_CHECK(r->meta_.schema_fp == schema.fingerprint(),
-           "segment " + r->meta_.uid + " was built with a different schema");
+           "segment " + r->meta_.uid + " was built with a different schema or format version; rebuild the index");
   const uint32_t n = r->meta_.num_docs;
 
   r->terms_ = TermDictReader(st.open("terms.dict"));

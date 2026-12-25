@@ -1,5 +1,9 @@
 #include "index/shard_index.h"
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -14,13 +18,16 @@ namespace dc::index {
 
 namespace {
 constexpr const char* kCommitFile = "COMMIT";
-constexpr const char* kWalFile = "wal.log";
+constexpr const char* kWalFile = "wal.log";   // rotated logs are wal.<sequence>.log
+constexpr const char* kLockFile = "LOCK";
 }  // namespace
 
 ShardIndex::ShardIndex(std::string dir, Schema schema, IndexOptions opt)
     : dir_(std::move(dir)), schema_(std::move(schema)), opt_(std::move(opt)) {
   policy_ = make_merge_policy(opt_.merge_policy);
   snapshot_ = std::make_shared<Snapshot>();
+  // Caches compare generations, so a restarted shard must not reuse earlier ones.
+  generation_.store(static_cast<uint64_t>(wall_ms()) << 10);
 }
 
 ShardIndex::~ShardIndex() {
@@ -30,7 +37,7 @@ ShardIndex::~ShardIndex() {
       bool has_ram = false;
       {
         std::lock_guard<std::mutex> lk(mu_);
-        for (auto& e : segments_) has_ram |= e.ram;
+        for (auto& e : segments_) has_ram |= e.ram || (!opt_.wal && e.deletes_dirty);
         has_ram |= !buffer_.empty();
       }
       if (has_ram) flush();
@@ -38,7 +45,7 @@ ShardIndex::~ShardIndex() {
       LOG_WARN("final flush failed: " << e.what());
     }
   }
-  if (wal_.is_open()) wal_.close();
+  if (lock_fd_ >= 0) ::close(lock_fd_);
 }
 
 std::string ShardIndex::new_segment_uid() {
@@ -64,6 +71,7 @@ SegmentWriteOptions ShardIndex::write_options(const std::string& uid, const std:
 void ShardIndex::open() {
   ensure_dir(dir_);
   std::lock_guard<std::mutex> lk(mu_);
+  if (!opt_.read_only) lock_directory();
   std::set<std::string> live_files;
   std::string commit_path = join_path(dir_, kCommitFile);
   if (path_exists(commit_path)) {
@@ -87,8 +95,9 @@ void ShardIndex::open() {
       segments_.push_back(std::move(e));
     }
   }
-  // Garbage-collect files left behind by crashed flushes/merges.
-  for (const auto& f : list_dir(dir_)) {
+  // Garbage-collect files left behind by crashed flushes/merges. A reader must not:
+  // they may belong to a writer that is about to commit them.
+  for (const auto& f : opt_.read_only ? std::vector<std::string>{} : list_dir(dir_)) {
     bool is_seg = f.rfind("seg_", 0) == 0, is_del = f.rfind("del_", 0) == 0;
     if ((is_seg || is_del) && !live_files.count(f)) {
       LOG_WARN("removing unreferenced " << f);
@@ -96,20 +105,18 @@ void ShardIndex::open() {
     }
   }
   if (!opt_.read_only && opt_.wal) {
-    std::vector<std::string> wals;
+    std::vector<std::string> rotated;  // zero-padded sequence numbers sort in write order
     for (const auto& f : list_dir(dir_))
-      if (f.rfind("wal.", 0) == 0 && f.size() > 8 && f.substr(f.size() - 4) == ".log" && f != kWalFile)
-        wals.push_back(f);
-    std::sort(wals.begin(), wals.end());
-    for (const auto& w : wals) {
-      replay_wal(join_path(dir_, w));
-      pending_wal_old_.push_back(join_path(dir_, w));
+      if (f.rfind("wal.", 0) == 0 && f.size() == 18 && f.substr(14) == ".log") rotated.push_back(f);
+    for (const auto& f : rotated) {
+      replay_wal(join_path(dir_, f));
+      rotated_wals_.push_back(join_path(dir_, f));
+      next_wal_seq_ = std::stoull(f.substr(4, 10)) + 1;
     }
-    if (path_exists(join_path(dir_, kWalFile))) replay_wal(join_path(dir_, kWalFile));
+    std::string current = join_path(dir_, kWalFile);
+    uint64_t valid = path_exists(current) ? replay_wal(current).valid_bytes : 0;
     refresh_locked();
-    wal_path_ = join_path(dir_, kWalFile);
-    wal_.open(wal_path_, std::ios::app | std::ios::binary);
-    DC_CHECK(wal_.good(), "cannot open WAL " + wal_path_);
+    wal_.open(current, valid);
   }
   publish_locked();
   LOG_INFO("opened shard index " << dir_ << ": " << segments_.size() << " segments, "
@@ -120,48 +127,46 @@ void ShardIndex::open() {
   }
 }
 
-void ShardIndex::replay_wal(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  std::string line;
-  size_t n = 0;
-  while (std::getline(in, line)) {
-    if (line.size() < 2) continue;
-    char op = line[0];
-    std::string payload = line.substr(2);
+void ShardIndex::lock_directory() {
+  std::string path = join_path(dir_, kLockFile);
+  lock_fd_ = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+  if (lock_fd_ < 0) fail("cannot create " + path);
+  if (::flock(lock_fd_, LOCK_EX | LOCK_NB) != 0) fail("index at " + dir_ + " is open for writing elsewhere");
+}
+
+Wal::Recovered ShardIndex::replay_wal(const std::string& path) {
+  auto r = Wal::replay(path, [&](char op, std::string_view payload) {
     try {
       if (op == 'A') {
-        json j = json::parse(payload);
-        Document d = parse_document(j, schema_);
-        remove_locked(d.id);
-        buffer_ids_[d.id] = buffer_.size();
-        buffer_.push_back(std::move(d));
-        buffer_live_.push_back(true);
-        buffer_add_ns_.push_back(now_ns());
+        buffer_locked(parse_document(json::parse(payload), schema_));
       } else if (op == 'D') {
-        remove_locked(payload);
+        unbuffer_locked(std::string(payload));
+        tombstone_locked(std::string(payload));
       }
-      ++n;
     } catch (const std::exception& e) {
-      LOG_WARN("skipping corrupt WAL entry in " << path << ": " << e.what());
+      LOG_ERROR("skipping a logged operation this build cannot apply (" << path << "): " << e.what());
     }
-  }
-  LOG_INFO("replayed " << n << " WAL operations from " << path);
+  });
+  if (r.dropped_bytes) LOG_WARN("dropped " << r.dropped_bytes << " bytes of an incomplete record in " << path);
+  wal_dropped_bytes_ += r.dropped_bytes;
+  LOG_INFO("replayed " << r.records << " operations from " << path);
+  return r;
 }
 
-void ShardIndex::wal_append(char op, const std::string& payload) {
-  if (!wal_.is_open()) return;
-  wal_ << op << ' ' << payload << '\n';
-  wal_.flush();  // page cache; fsync happens at commit (group-commit style)
-}
-
-void ShardIndex::wal_rotate_locked(std::string* old_path) {
-  if (!wal_.is_open()) return;
-  wal_.close();
+void ShardIndex::rotate_wal_locked() {
+  if (!wal_.is_open() || wal_.empty()) return;
   std::ostringstream os;
-  os << "wal." << std::setw(10) << std::setfill('0') << (commit_gen_ + 1) << "." << now_ns() << ".log";
-  *old_path = join_path(dir_, os.str());
-  std::rename(wal_path_.c_str(), old_path->c_str());
-  wal_.open(wal_path_, std::ios::app | std::ios::binary);
+  os << "wal." << std::setw(10) << std::setfill('0') << next_wal_seq_++ << ".log";
+  std::string archive = join_path(dir_, os.str());
+  wal_.rotate(archive);
+  rotated_wals_.push_back(archive);
+}
+
+void ShardIndex::drop_wals_locked(const std::vector<std::string>& paths) {
+  for (const auto& p : paths) {
+    std::remove(p.c_str());
+    std::erase(rotated_wals_, p);
+  }
 }
 
 void ShardIndex::commit() {
@@ -170,6 +175,7 @@ void ShardIndex::commit() {
 }
 
 void ShardIndex::commit_locked() {
+  commit_pending_ = true;
   ++commit_gen_;
   std::vector<std::string> obsolete_dels;
   json segs = json::array();
@@ -195,14 +201,14 @@ void ShardIndex::commit_locked() {
             {"segments", segs},
             {"committed_ms", wall_ms()}};
   write_file_atomic(join_path(dir_, kCommitFile), c.dump(2));
+  commit_pending_ = false;
   for (auto& d : obsolete_dels) remove_all(join_path(dir_, d));
-  for (auto& w : pending_wal_old_) std::remove(w.c_str());
-  pending_wal_old_.clear();
 }
 
 void ShardIndex::adopt_segment(const std::string& uid) {
   auto storage = std::make_shared<DirStorage>(join_path(dir_, uid), false);
   auto seg = SegmentReader::open(storage, schema_);
+  sync_dir(join_path(dir_, uid));
   std::lock_guard<std::mutex> lk(mu_);
   SegEntry e;
   e.seg = seg;
@@ -215,35 +221,45 @@ void ShardIndex::adopt_segment(const std::string& uid) {
 void ShardIndex::add(Document doc, const std::string& raw_json) {
   DC_CHECK(!opt_.read_only, "index is read-only");
   std::lock_guard<std::mutex> lk(mu_);
-  if (opt_.wal) wal_append('A', raw_json);
-  remove_locked(doc.id);  // add == upsert
-  buffer_ids_[doc.id] = buffer_.size();
-  buffer_.push_back(std::move(doc));
-  buffer_live_.push_back(true);
-  buffer_add_ns_.push_back(now_ns());
+  if (opt_.wal) wal_.append('A', raw_json);
+  buffer_locked(std::move(doc));
   docs_added_.fetch_add(1);
 }
 
 bool ShardIndex::remove(const std::string& id) {
   DC_CHECK(!opt_.read_only, "index is read-only");
   std::lock_guard<std::mutex> lk(mu_);
-  if (opt_.wal) wal_append('D', id);
-  bool found = remove_locked(id);
-  if (found) {
-    docs_deleted_.fetch_add(1);
-    publish_locked();
-  }
-  return found;
+  if (opt_.wal) wal_.append('D', id);
+  bool buffered = unbuffer_locked(id);
+  bool searchable = tombstone_locked(id);
+  if (searchable) publish_locked();
+  if (buffered || searchable) docs_deleted_.fetch_add(1);
+  return buffered || searchable;
 }
 
-bool ShardIndex::remove_locked(const std::string& id) {
+void ShardIndex::sync() {
+  if (opt_.wal && opt_.wal_sync && !opt_.read_only) wal_.sync();
+}
+
+// An older copy in a segment keeps serving until refresh_locked() replaces it.
+void ShardIndex::buffer_locked(Document doc) {
+  unbuffer_locked(doc.id);
+  buffer_ids_[doc.id] = buffer_.size();
+  buffer_.push_back(std::move(doc));
+  buffer_live_.push_back(true);
+  buffer_add_ns_.push_back(now_ns());
+}
+
+bool ShardIndex::unbuffer_locked(const std::string& id) {
+  auto it = buffer_ids_.find(id);
+  if (it == buffer_ids_.end()) return false;
+  buffer_live_[it->second] = false;
+  buffer_ids_.erase(it);
+  return true;
+}
+
+bool ShardIndex::tombstone_locked(const std::string& id) {
   bool found = false;
-  auto bit = buffer_ids_.find(id);
-  if (bit != buffer_ids_.end()) {
-    buffer_live_[bit->second] = false;
-    buffer_ids_.erase(bit);
-    found = true;
-  }
   for (auto& e : segments_) {
     auto d = e.seg->find(id);
     if (!d || (e.deletes && e.deletes->contains(*d))) continue;
@@ -271,11 +287,13 @@ void ShardIndex::refresh_locked() {
     b.add(buffer_[i]);
     add_times.push_back(buffer_add_ns_[i]);
   }
-  buffer_.clear();
-  buffer_live_.clear();
-  buffer_ids_.clear();
-  buffer_add_ns_.clear();
-  if (b.num_docs() == 0) return;
+  auto clear_buffer = [&] {
+    buffer_.clear();
+    buffer_live_.clear();
+    buffer_ids_.clear();
+    buffer_add_ns_.clear();
+  };
+  if (b.num_docs() == 0) return clear_buffer();
   auto storage = std::make_shared<MemoryStorage>();
   auto wo = write_options(new_segment_uid(), "refresh");
   wo.build_hnsw = false;  // RAM segments are small: vector search scans them
@@ -283,7 +301,10 @@ void ShardIndex::refresh_locked() {
   SegEntry e;
   e.seg = SegmentReader::open(storage, schema_);
   e.ram = true;
+  // Nothing above changed the index, so a failure leaves the buffer to retry.
+  for (const auto& [id, _] : buffer_ids_) tombstone_locked(id);
   segments_.push_back(std::move(e));
+  clear_buffer();
   publish_locked();
   uint64_t t = now_ns();
   for (uint64_t a : add_times) visibility_us_.record((t - a) / 1000);
@@ -298,6 +319,7 @@ void ShardIndex::flush() {
   std::vector<std::string> uids;
   std::vector<MergeSource> sources;
   std::vector<std::shared_ptr<const RoaringBitmap>> captured;
+  std::vector<std::string> wals;  // exactly the log files whose writes this flush makes durable
   std::string uid;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -308,15 +330,15 @@ void ShardIndex::flush() {
       sources.push_back({e.seg, e.deletes});
       captured.push_back(e.deletes);
     }
-    if (sources.empty()) {
-      bool dirty = false;
+    rotate_wal_locked();
+    wals = rotated_wals_;
+    if (sources.empty()) {  // nothing but tombstones, if anything
+      bool dirty = commit_pending_ || !wals.empty();
       for (auto& e : segments_) dirty |= e.deletes_dirty;
       if (dirty) commit_locked();
+      drop_wals_locked(wals);
       return;
     }
-    std::string old;
-    wal_rotate_locked(&old);
-    if (!old.empty()) pending_wal_old_.push_back(old);
     uid = new_segment_uid();
   }
   auto storage = std::make_shared<DirStorage>(join_path(dir_, uid), true);
@@ -327,18 +349,22 @@ void ShardIndex::flush() {
   {
     std::lock_guard<std::mutex> lk(mu_);
     install_merged_locked(uids, captured, res, reader);
-    commit_locked();
-    publish_locked();
+    drop_wals_locked(wals);
   }
   bytes_flushed_.fetch_add(res.bytes_written);
   flushes_.fetch_add(1);
   flush_us_.record(sw.elapsed_us());
-  merge_cv_.notify_one();
+  {
+    std::lock_guard<std::mutex> lk(wake_mu_);
+    merge_wanted_ = true;
+  }
+  wake_cv_.notify_all();
 }
 
 void ShardIndex::install_merged_locked(const std::vector<std::string>& uids,
                                        const std::vector<std::shared_ptr<const RoaringBitmap>>& captured,
                                        const MergeResult& res, std::shared_ptr<SegmentReader> merged) {
+  if (merged) sync_dir(join_path(dir_, merged->uid()));
   std::vector<uint32_t> carried;
   size_t insert_at = SIZE_MAX;
   for (size_t i = 0; i < uids.size(); ++i) {
@@ -357,6 +383,7 @@ void ShardIndex::install_merged_locked(const std::vector<std::string>& uids,
     }
   }
   std::vector<SegEntry> next;
+  std::vector<std::shared_ptr<SegmentReader>> replaced;
   for (size_t k = 0; k < segments_.size(); ++k) {
     bool is_source = std::find(uids.begin(), uids.end(), segments_[k].seg->uid()) != uids.end();
     if (k == insert_at && merged) {
@@ -371,12 +398,15 @@ void ShardIndex::install_merged_locked(const std::vector<std::string>& uids,
       next.push_back(std::move(e));
     }
     if (is_source) {
-      segments_[k].seg->mark_obsolete();
+      replaced.push_back(segments_[k].seg);
       continue;
     }
     next.push_back(std::move(segments_[k]));
   }
   segments_ = std::move(next);
+  publish_locked();
+  commit_locked();  // if this throws, the files the old commit names stay on disk
+  for (auto& seg : replaced) seg->mark_obsolete();
 }
 
 void ShardIndex::publish_locked() {
@@ -410,6 +440,7 @@ std::vector<SegmentStat> ShardIndex::disk_stats_locked() const {
 
 void ShardIndex::maybe_merge() {
   if (opt_.read_only) return;
+  std::lock_guard<std::mutex> mlk(merge_mu_);
   std::vector<MergeSpec> specs;
   {
     std::lock_guard<std::mutex> lk(mu_);
@@ -423,6 +454,7 @@ void ShardIndex::maybe_merge() {
 void ShardIndex::force_merge(int max_segments) {
   if (opt_.read_only) return;
   flush();
+  std::lock_guard<std::mutex> mlk(merge_mu_);
   for (int round = 0; round < 64; ++round) {
     std::vector<MergeSpec> specs;
     {
@@ -464,8 +496,6 @@ void ShardIndex::run_merge(const MergeSpec& spec) {
     else storage->destroy();
     std::lock_guard<std::mutex> lk(mu_);
     install_merged_locked(spec.uids, captured, res, reader);
-    commit_locked();
-    publish_locked();
     for (auto& u : spec.uids) merging_.erase(u);
     bytes_merge_written_.fetch_add(res.bytes_written);
     bytes_merge_read_.fetch_add(res.bytes_read);
@@ -484,8 +514,8 @@ void ShardIndex::maintenance_loop() {
   uint64_t last_flush = now_ns();
   while (!stop_.load()) {
     {
-      std::unique_lock<std::mutex> lk(merge_cv_mu_);
-      merge_cv_.wait_for(lk, std::chrono::milliseconds(opt_.refresh_ms), [this] { return stop_.load(); });
+      std::unique_lock<std::mutex> lk(wake_mu_);
+      wake_cv_.wait_for(lk, std::chrono::milliseconds(opt_.refresh_ms), [this] { return stop_.load(); });
     }
     if (stop_.load()) break;
     try {
@@ -509,8 +539,9 @@ void ShardIndex::maintenance_loop() {
 void ShardIndex::merge_loop() {
   while (!stop_.load()) {
     {
-      std::unique_lock<std::mutex> lk(merge_cv_mu_);
-      merge_cv_.wait_for(lk, std::chrono::milliseconds(1000), [this] { return stop_.load(); });
+      std::unique_lock<std::mutex> lk(wake_mu_);
+      wake_cv_.wait_for(lk, std::chrono::milliseconds(1000), [this] { return stop_.load() || merge_wanted_; });
+      merge_wanted_ = false;
     }
     if (stop_.load()) break;
     try {
@@ -522,8 +553,11 @@ void ShardIndex::merge_loop() {
 }
 
 void ShardIndex::stop_background() {
-  stop_.store(true);
-  merge_cv_.notify_all();
+  {
+    std::lock_guard<std::mutex> lk(wake_mu_);
+    stop_.store(true);
+  }
+  wake_cv_.notify_all();
   if (maint_thread_.joinable()) maint_thread_.join();
   if (merge_thread_.joinable()) merge_thread_.join();
 }
@@ -553,6 +587,8 @@ json ShardIndex::stats() const {
           {"max_docs", max_docs},
           {"live_docs", max_docs - dels},
           {"buffered_docs", buffer_.size()},
+          {"wal_syncs", wal_.syncs()},
+          {"wal_dropped_bytes", wal_dropped_bytes_},
           {"disk_bytes", disk_bytes},
           {"ram_bytes", ram_bytes},
           {"docs_added", docs_added_.load()},

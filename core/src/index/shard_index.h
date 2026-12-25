@@ -1,13 +1,16 @@
 // One shard's index: a list of immutable segments plus near-real-time writes.
 //
 // Write path:
-//   add()/remove()  → write-ahead log + in-memory buffer (deletes become
-//                      tombstones immediately)
-//   refresh()       → buffer becomes a RAM segment; searchable (every
-//                      refresh_ms, default 200 ms → "new doc searchable < 1 s")
+//   add()/remove()  → write-ahead log + in-memory buffer. A delete is a tombstone
+//                      at once; an update leaves the old copy searchable
+//   sync()          → everything logged so far survives a power cut; call it
+//                      before acknowledging a write
+//   refresh()       → buffer becomes a RAM segment and the copies it replaces get
+//                      their tombstones, both in one published snapshot (every
+//                      refresh_ms, default 200 ms)
 //   flush()         → RAM segments merged into one on-disk segment, commit
-//                      point written, WAL rotated (every flush_ms or when RAM
-//                      segments grow past ram_max_bytes)
+//                      point written, then the log files it covers are deleted
+//                      (every flush_ms or when RAM segments pass ram_max_bytes)
 //   merge thread    → merge policy picks disk segments to merge in background
 //
 // Read path: snapshot() returns an immutable point-in-time view (segments +
@@ -17,7 +20,6 @@
 
 #include <atomic>
 #include <condition_variable>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -29,6 +31,7 @@
 #include "codec/roaring.h"
 #include "index/merge_policy.h"
 #include "index/segment.h"
+#include "index/wal.h"
 #include "util/histogram.h"
 
 namespace dc::index {
@@ -40,6 +43,7 @@ struct IndexOptions {
   uint32_t refresh_max_docs = 20000;          // refresh early when the buffer grows
   uint64_t ram_max_bytes = 256ull << 20;      // flush early when RAM segments grow
   bool wal = true;
+  bool wal_sync = true;                       // sync() reaches stable storage; false trusts the page cache
   bool background = true;                     // run refresh/flush/merge threads
   json merge_policy = json{{"type", "tiered"}};
   vec::HnswParams hnsw;
@@ -73,6 +77,7 @@ class ShardIndex {
   // `raw_json` is what gets logged to the WAL (the original request line).
   void add(Document doc, const std::string& raw_json);
   bool remove(const std::string& id);
+  void sync();
   void refresh();
   void flush();
   void maybe_merge();                 // run the merge policy once (synchronously)
@@ -103,14 +108,18 @@ class ShardIndex {
   void refresh_locked();
   void publish_locked();
   void commit_locked();
-  void wal_append(char op, const std::string& payload);
-  void wal_rotate_locked(std::string* old_path);
-  void replay_wal(const std::string& path);
-  bool remove_locked(const std::string& id);
+  void lock_directory();
+  void rotate_wal_locked();
+  Wal::Recovered replay_wal(const std::string& path);
+  void drop_wals_locked(const std::vector<std::string>& paths);
+  void buffer_locked(Document doc);
+  bool unbuffer_locked(const std::string& id);
+  bool tombstone_locked(const std::string& id);
   std::vector<SegmentStat> disk_stats_locked() const;
   void run_merge(const MergeSpec& spec);
-  // Replace `sources` (by uid) with `merged`, carrying deletes that arrived
-  // during the merge through the doc maps.
+  // Replaces `sources` (by uid) with `merged`, carrying deletes that arrived
+  // during the merge through the doc maps, then publishes and commits. The
+  // sources' files are released only once the commit no longer names them.
   void install_merged_locked(const std::vector<std::string>& uids,
                              const std::vector<std::shared_ptr<const RoaringBitmap>>& captured,
                              const MergeResult& res, std::shared_ptr<SegmentReader> merged);
@@ -132,19 +141,24 @@ class ShardIndex {
   std::set<std::string> merging_;
   std::atomic<uint64_t> next_uid_{1};
   uint64_t commit_gen_ = 0;
-  std::ofstream wal_;
-  std::string wal_path_;
-  std::vector<std::string> pending_wal_old_;
+  bool commit_pending_ = false;         // segments_ changed since the last successful commit
+  Wal wal_;
+  uint64_t next_wal_seq_ = 1;
+  std::vector<std::string> rotated_wals_;  // hold writes that no commit covers yet
+  uint64_t wal_dropped_bytes_ = 0;
+  int lock_fd_ = -1;
 
   mutable std::mutex snap_mu_;
   std::shared_ptr<const Snapshot> snapshot_;
   std::atomic<uint64_t> generation_{0};
 
   std::mutex flush_mu_;                 // one flush at a time
+  std::mutex merge_mu_;                 // one merge at a time: two that share a source would both install it
   std::atomic<bool> stop_{false};
   std::thread maint_thread_, merge_thread_;
-  std::condition_variable merge_cv_;
-  std::mutex merge_cv_mu_;
+  std::condition_variable wake_cv_;
+  std::mutex wake_mu_;
+  bool merge_wanted_ = false;           // guarded by wake_mu_
 
   // stats
   std::atomic<uint64_t> docs_added_{0}, docs_deleted_{0}, refreshes_{0}, flushes_{0}, merges_{0};

@@ -142,6 +142,12 @@ class MemoryStorage : public SegmentStorage {
 // Filesystem utilities.
 std::string read_file(const std::string& path);
 void write_file_atomic(const std::string& path, std::string_view contents);  // tmp + fsync + rename
+// Forces written data to stable storage; throws on failure. macOS keeps data in the
+// drive's cache after fsync(), so `full` asks for F_FULLFSYNC there. One full sync
+// also covers everything fsync'ed to the same drive before it.
+void sync_fd(int fd, const std::string& what, bool full = true);
+void sync_dir(const std::string& path);  // makes creates and renames inside `path` durable
+std::string parent_dir(const std::string& path);
 void ensure_dir(const std::string& path);
 bool path_exists(const std::string& path);
 void remove_all(const std::string& path);

@@ -292,16 +292,14 @@ TEST(ShardIndex, NrtRefreshFlushDeleteReopen) {
     EXPECT_EQ(idx.snapshot()->max_docs, uint64_t(118));
   }
   {
-    // WAL replay: adds that were never flushed survive a crash-like reopen.
-    IndexOptions io2 = io;
-    auto idx = std::make_unique<ShardIndex>(dir, schema, io2);
-    idx->open();
+    // WAL replay: adds that were never flushed survive a crash (a copy of the open directory).
+    ShardIndex idx(dir, schema, io);
+    idx.open();
     json j = make_doc(500, "garlic naan");
-    idx->add(parse_document(j, schema), j.dump());
-    idx->stop_background();
-    // Simulate a crash: leak the object so the destructor's final flush never runs.
-    (void)idx.release();
-    ShardIndex again(dir, schema, io2);
+    idx.add(parse_document(j, schema), j.dump());
+    std::string copy = tmpdir("nrt_crash");
+    std::filesystem::copy(dir, copy, std::filesystem::copy_options::recursive);
+    ShardIndex again(copy, schema, io);
     again.open();
     bool found = false;
     for (auto& sv : again.snapshot()->segments) found |= sv.seg->find("d:500").has_value();

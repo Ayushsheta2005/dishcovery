@@ -106,9 +106,10 @@ void FileOutputStream::write(const void* p, size_t n) {
 void FileOutputStream::close() {
   if (fd_ < 0) return;
   flush_buffer();
-  ::fsync(fd_);
-  ::close(fd_);
+  sync_fd(fd_, path_, false);  // the commit point that names this file does the full sync
+  int fd = fd_;
   fd_ = -1;
+  if (::close(fd) != 0) fail("close " + path_ + ": " + errno_str());
 }
 
 DirStorage::DirStorage(std::string dir, bool create_dir) : dir_(std::move(dir)) {
@@ -187,16 +188,45 @@ void write_file_atomic(const std::string& path, std::string_view contents) {
     FileOutputStream out(tmp, 1 << 16);
     out.write(contents.data(), contents.size());
     out.close();
+    int fd = ::open(tmp.c_str(), O_RDONLY);
+    if (fd < 0) fail("open " + tmp + ": " + errno_str());
+    try {
+      sync_fd(fd, tmp);
+    } catch (...) {
+      ::close(fd);
+      throw;
+    }
+    ::close(fd);
   }
   if (::rename(tmp.c_str(), path.c_str()) != 0) fail("rename " + tmp + ": " + errno_str());
-  // fsync the directory so the rename is durable.
+  sync_dir(parent_dir(path));
+}
+
+void sync_fd(int fd, const std::string& what, bool full) {
+#ifdef F_FULLFSYNC
+  if (full && ::fcntl(fd, F_FULLFSYNC) == 0) return;  // unsupported on some file systems
+#else
+  (void)full;
+#endif
+  while (::fsync(fd) != 0)
+    if (errno != EINTR) fail("fsync " + what + ": " + errno_str());
+}
+
+std::string parent_dir(const std::string& path) {
   std::string dir = fs::path(path).parent_path().string();
-  if (dir.empty()) dir = ".";
-  int dfd = ::open(dir.c_str(), O_RDONLY);
-  if (dfd >= 0) {
-    ::fsync(dfd);
-    ::close(dfd);
+  return dir.empty() ? "." : dir;
+}
+
+void sync_dir(const std::string& path) {
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) fail("open directory " + path + ": " + errno_str());
+  try {
+    sync_fd(fd, path);
+  } catch (...) {
+    ::close(fd);
+    throw;
   }
+  ::close(fd);
 }
 
 void ensure_dir(const std::string& path) {
