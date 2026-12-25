@@ -40,6 +40,7 @@ def mmr(items: Sequence[Mapping], scores: Sequence[float], k: int, lam: float = 
     """Return indices of the selected items in order."""
     rel = _normalise(list(scores))
     remaining = list(range(len(items)))
+    redundancy = [0.0] * len(items)  # largest similarity to anything chosen so far
     chosen: List[int] = []
     per_rest: Dict[str, int] = defaultdict(int)
     while remaining and len(chosen) < k:
@@ -48,8 +49,7 @@ def mmr(items: Sequence[Mapping], scores: Sequence[float], k: int, lam: float = 
             rid = items[i].get("restaurant_id", "")
             if per_rest[rid] >= max_per_restaurant:
                 continue
-            red = max((similarity(items[i], items[j]) for j in chosen), default=0.0)
-            v = lam * rel[i] - (1 - lam) * red
+            v = lam * rel[i] - (1 - lam) * redundancy[i]
             if v > best_val:
                 best, best_val = i, v
         if best is None:  # only capped restaurants left: relax the cap
@@ -57,6 +57,8 @@ def mmr(items: Sequence[Mapping], scores: Sequence[float], k: int, lam: float = 
         chosen.append(best)
         remaining.remove(best)
         per_rest[items[best].get("restaurant_id", "")] += 1
+        for i in remaining:
+            redundancy[i] = max(redundancy[i], similarity(items[i], items[best]))
     return chosen
 
 

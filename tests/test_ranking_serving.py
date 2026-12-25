@@ -130,3 +130,35 @@ def test_hedging_and_failover(fake_replicas):
         for r in (r1, r2, r3):
             await r.cleanup()
     asyncio.run(go())
+
+
+def test_mmr_matches_its_definition():
+    import random
+
+    from dishcovery.ranking.diversify import similarity
+
+    def by_definition(items, scores, k, lam, cap):
+        lo, hi = min(scores), max(scores)
+        rel = [(s - lo) / (hi - lo) for s in scores]
+        chosen = []
+        while len(chosen) < min(k, len(items)):
+            left = [i for i in range(len(items)) if i not in chosen]
+            count = [sum(items[j]["restaurant_id"] == items[i]["restaurant_id"] for j in chosen)
+                     for i in range(len(items))]
+            open_ = [i for i in left if count[i] < cap]
+            if open_:
+                def value(i):
+                    return lam * rel[i] - (1 - lam) * max((similarity(items[i], items[j]) for j in chosen), default=0.0)
+                chosen.append(max(open_, key=value))
+            else:
+                chosen.append(max(left, key=lambda i: rel[i]))
+        return chosen
+
+    rng = random.Random(3)
+    for _ in range(100):
+        n = rng.randint(2, 40)
+        items = [{"restaurant_id": f"r{rng.randint(0, 8)}", "canonical_dish": rng.choice(["", "biryani", "dosa", "taco"]),
+                  "cuisines": rng.choice([[], ["indian"], ["mexican"]])} for _ in range(n)]
+        scores = [rng.random() for _ in range(n)]
+        k, lam, cap = rng.randint(1, 12), rng.random(), rng.randint(1, 3)
+        assert mmr(items, scores, k, lam, cap) == by_definition(items, scores, k, lam, cap)
