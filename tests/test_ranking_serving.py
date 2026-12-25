@@ -116,7 +116,7 @@ def test_hedging_and_failover(fake_replicas):
             name, body, _ = await g.request("/search", {})
             took = time.perf_counter() - t0
             assert body["who"] == p_fast and took < 0.25 and g.stats["hedges"] == 1
-            assert g.generation == 7
+            assert dict(g.generation)[name] == 7
             # Failover: a 503 replica is retried on the healthy one.
             g2 = ShardGroup(1, [f"http://127.0.0.1:{p_dead}", f"http://127.0.0.1:{p_fast}"], s,
                             ClientOptions(timeout_s=1.0, hedge=False))

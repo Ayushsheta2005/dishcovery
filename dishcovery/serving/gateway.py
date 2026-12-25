@@ -19,7 +19,8 @@ import orjson
 from aiohttp import web
 
 from dishcovery.config import Config, load_config
-from dishcovery.serving.broker import SYSTEMS, Broker, SearchParams
+from dishcovery.serving.broker import SYSTEMS, Broker, SearchParams, parse_when
+from dishcovery.serving.shard_client import ShardError
 
 _PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Dishcovery</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -33,14 +34,15 @@ input,select{font:inherit;padding:6px}#q{width:50%}.r{padding:8px 0;border-botto
 <div id=u class=m></div><div id=out></div>
 <script>
 const $=id=>document.getElementById(id);
+const h=v=>String(v??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');  // names are user content
 $('f').onsubmit=async e=>{e.preventDefault();
  const p=new URLSearchParams({q:$('q').value,lat:$('lat').value,lon:$('lon').value,system:$('sys').value});
  const r=await (await fetch('/search?'+p)).json();
  const u=r.understanding||{};
  $('u').textContent=`intent=${u.intent} corrected="${u.corrected}" filters=${JSON.stringify(u.filters||{})} `+
    `· ${Object.entries(r.timings_ms||{}).map(([k,v])=>k+'='+v+'ms').join(' ')}`;
- $('out').innerHTML=(r.results||[]).map(x=>`<div class=r><b>${x.name}</b> · ${x.type} · ${x.restaurant_name}
-  <div class=m>${(x.cuisines||[]).join(', ')} · ${'$'.repeat(x.price_tier||1)} · ★${x.rating} ·
+ $('out').innerHTML=(r.results||[]).map(x=>`<div class=r><b>${h(x.name)}</b> · ${h(x.type)} · ${h(x.restaurant_name)}
+  <div class=m>${h((x.cuisines||[]).join(', '))} · ${'$'.repeat(x.price_tier||1)} · ★${x.rating} ·
   ${x.distance_km} km · ${x.open_now?'open':'closed'}</div><div class=t>${JSON.stringify(x.paths)}</div></div>`).join('');};
 </script></body></html>"""
 
@@ -98,15 +100,21 @@ def create_app(cfg: Config, broker: Optional[Broker] = None) -> web.Application:
         await app_["broker"].close()
         await app_["http"].close()
 
-    async def search_get(req: web.Request):
-        p = _params(dict(req.query))
+    async def run_search(req: web.Request, fields: Dict[str, Any]):
+        try:
+            p = _params(fields)
+            parse_when(p.when)
+        except (ValueError, TypeError) as e:
+            return _json({"error": f"bad request: {e}"}, 400)
         if p.system not in SYSTEMS:
             return _json({"error": f"unknown system {p.system}", "systems": list(SYSTEMS)}, 400)
         return _json(await req.app["broker"].search(p))
 
+    async def search_get(req: web.Request):
+        return await run_search(req, dict(req.query))
+
     async def search_post(req: web.Request):
-        p = _params(orjson.loads(await req.read()))
-        return _json(await req.app["broker"].search(p))
+        return await run_search(req, orjson.loads(await req.read()))
 
     async def autocomplete(req: web.Request):
         q = req.query.get("q", "")
@@ -122,11 +130,17 @@ def create_app(cfg: Config, broker: Optional[Broker] = None) -> web.Application:
         body = orjson.loads(await req.read())
         docs = body if isinstance(body, list) else [body]
         refresh = req.query.get("refresh") == "true"
-        return _json(await req.app["broker"].index_docs(docs, refresh=refresh))
+        try:
+            return _json(await req.app["broker"].index_docs(docs, refresh=refresh))
+        except ShardError as e:
+            return _json({"error": str(e)}, 503)
 
     async def delete(req: web.Request):
         body = orjson.loads(await req.read())
-        return _json(await req.app["broker"].delete_docs(body["ids"]))
+        try:
+            return _json(await req.app["broker"].delete_docs(body["ids"]))
+        except ShardError as e:
+            return _json({"error": str(e)}, 503)
 
     async def metrics(req: web.Request):
         return web.Response(text=req.app["broker"].metrics.prometheus(), content_type="text/plain")

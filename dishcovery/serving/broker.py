@@ -111,7 +111,7 @@ class SearchParams:
     k: int = 20
     system: str = "full"
     debug: bool = False
-    use_cache: bool = True
+    use_cache: bool = True        # False also bypasses the understanding, embedding and filter caches
     filter_mode: Optional[str] = None
     ef: Optional[int] = None
     filters: Dict[str, Any] = field(default_factory=dict)   # explicit facet selections
@@ -170,23 +170,18 @@ class Broker:
             await self.refresh_generations()
 
     async def refresh_generations(self) -> None:
-        async def one(g: ShardGroup):
-            try:
-                await g.request("/health", None, method="GET", hedge=False)
-            except ShardError:
-                pass
-        await asyncio.gather(*(one(g) for g in self.groups))
+        await asyncio.gather(*(g.broadcast("/health", None, method="GET") for g in self.groups))
 
-    def generations(self) -> Tuple[int, ...]:
+    def generations(self) -> Tuple[Any, ...]:
         return tuple(g.generation for g in self.groups)
 
     # ------------------------------------------------------------- helpers
-    def _understand(self, q: str, sysc: SystemConfig) -> StructuredQuery:
+    def _understand(self, q: str, sysc: SystemConfig, use_cache: bool = True) -> StructuredQuery:
         if sysc.qu and self.qu is not None:
             def run():
                 qu = self.qu.with_config(**dict(sysc.qu_overrides)) if sysc.qu_overrides else self.qu
                 return qu.parse(q)
-            return self._qu_cache.get_or((q, sysc.qu_overrides), run)
+            return self._qu_cache.get_or((q, sysc.qu_overrides), run) if use_cache else run()
         sq = StructuredQuery(raw=q, normalized=normalize(q))
         sq.corrected = sq.normalized
         sq.tokens = sq.normalized.split()
@@ -194,14 +189,14 @@ class Broker:
         sq.intent = "dish"
         return sq
 
-    def _qvec(self, text: str) -> Optional[str]:
+    def _qvec(self, text: str, use_cache: bool = True) -> Optional[str]:
         if self.encoder is None or not text:
             return None
 
         def enc():
             v = np.asarray(self.encoder.encode_query(text), dtype="<f4")
             return base64.b64encode(v.tobytes()).decode()
-        return self._qvec_cache.get_or(text, enc)
+        return self._qvec_cache.get_or(text, enc) if use_cache else enc()
 
     def _filters(self, sq: StructuredQuery, p: SearchParams, slot: int) -> Dict[str, Any]:
         f: Dict[str, Any] = {"terms": {}, "range": {}}
@@ -247,7 +242,7 @@ class Broker:
         cache_key = None
         if p.use_cache and not p.return_features and not p.debug:
             cell = (round(p.lat, 3), round(p.lon, 3)) if p.lat is not None else None
-            cache_key = (p.system, normalize(p.q), cell, slot // 2, p.k, p.filter_mode, p.ef, p.hedge,
+            cache_key = (p.system, normalize(p.q), cell, slot, p.k, p.filter_mode, p.ef, p.hedge,
                          tuple(sorted((k, str(v)) for k, v in p.filters.items())))
             hit = self.cache.get(cache_key, self.generations())
             if hit is not None:
@@ -258,7 +253,7 @@ class Broker:
                 return out
 
         t = time.perf_counter()
-        sq = self._understand(p.q, sysc)
+        sq = self._understand(p.q, sysc, p.use_cache)
         timings["qu"] = (time.perf_counter() - t) * 1000
 
         terms = [{"text": x.text, "weight": x.weight, "group": x.group, "primary": x.source != "synonym"}
@@ -273,7 +268,7 @@ class Broker:
         t = time.perf_counter()
         qvec = None
         if "vector" in sysc.paths and sq.corrected:
-            qvec = self._qvec(sq.corrected)
+            qvec = self._qvec(sq.corrected, p.use_cache)
             if qvec:
                 paths["vector"] = {"k": self.bc["vector_k"], "ef": p.ef or self.bc["ef"], "vector_b64": qvec}
         timings["embed"] = (time.perf_counter() - t) * 1000
@@ -287,8 +282,11 @@ class Broker:
 
         req = {"terms": terms, "field_weights": field_weights, "filter": flt, "paths": paths,
                "filter_mode": p.filter_mode or self.bc["filter_mode"]}
+        if not p.use_cache:
+            req["filter_cache"] = False
 
         # ---- phase 1: scatter-gather
+        before = self.generations()
         t = time.perf_counter()
         results = await asyncio.gather(*(g.request("/search", req, hedge=p.hedge) for g in self.groups),
                                        return_exceptions=True)
@@ -306,55 +304,38 @@ class Broker:
             for k2, v in (body.get("timings_us") or {}).items():
                 shard_timings[k2] = max(shard_timings[k2], v / 1000.0)
 
-        # ---- fuse
-        t = time.perf_counter()
-        per_path: Dict[str, List[Tuple[float, Tuple[int, int, int]]]] = defaultdict(list)
-        for i, (_, body) in ok.items():
-            for path, pr in (body.get("paths") or {}).items():
-                for seg, doc, score in pr["hits"]:
-                    per_path[path].append((score, (i, seg, doc)))
-        ranked: Dict[str, List[Tuple[int, int, int]]] = {}
-        for path, hits in per_path.items():
-            hits.sort(key=lambda x: (-x[0], x[1]))
-            ranked[path] = [h[1] for h in hits]
-        if len(ranked) == 1:
-            path = next(iter(ranked))
-            fused = [(key, 1.0 / (self.bc["rrf_k"] + r)) for r, key in enumerate(ranked[path], start=1)]
-        else:
-            fused = rrf(ranked, k=self.bc["rrf_k"])
-        rank_of: Dict[str, Dict[Tuple[int, int, int], int]] = {
-            path: {key: r for r, key in enumerate(keys, start=1)} for path, keys in ranked.items()}
-        depth = p.depth or max(p.k, self.bc["facet_depth"],
-                               self.bc["rerank_depth"] if (sysc.rerank or p.return_features) else 0)
-        cands = fused[:depth]
-        timings["fuse"] = (time.perf_counter() - t) * 1000
-
-        # ---- phase 2: features + stored summaries, pinned to the phase-1 replica
-        t = time.perf_counter()
-        by_shard: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
-        for (i, seg, doc), _ in cands:
-            by_shard[i].append((seg, doc))
+        # A replica can fail between the phases, taking its snapshot with it. Its shard
+        # then starts over on another replica; if that fails too, it is reported missing.
         feat_req_base = {"terms": terms, "field_weights": field_weights,
                          "user": {"lat": p.lat, "lon": p.lon, "slot": slot}}
         if qvec:
             feat_req_base["vector_b64"] = qvec
-
-        async def fetch(i: int):
-            rep, body = ok[i]
-            payload = dict(feat_req_base, ctx=body["ctx"], docs=by_shard[i])
-            return i, await self.groups[i].request("/features", payload, pin=rep)
-
-        feats = await asyncio.gather(*(fetch(i) for i in by_shard), return_exceptions=True)
-        timings["phase2"] = (time.perf_counter() - t) * 1000
         info: Dict[Tuple[int, int, int], Tuple[Dict[str, float], dict, str]] = {}
-        for r in feats:
-            if isinstance(r, BaseException):
-                self.metrics.inc("feature_errors")
-                continue
-            i, (_, body, _) = r
-            names = body["names"]
-            for (seg, doc), row, did, summary in zip(by_shard[i], body["rows"], body["ids"], body.get("docs") or []):
-                info[(i, seg, doc)] = (dict(zip(names, row)), summary or {}, did)
+        timings["fuse"] = timings["phase2"] = 0.0
+        for attempt in (1, 2):
+            t = time.perf_counter()
+            ranked, rank_of, fused = self._fuse(ok)
+            depth = p.depth or max(p.k, self.bc["facet_depth"],
+                                   self.bc["rerank_depth"] if (sysc.rerank or p.return_features) else 0)
+            cands = fused[:depth]
+            timings["fuse"] += (time.perf_counter() - t) * 1000
+            t = time.perf_counter()
+            lost = await self._fetch_features(ok, [key for key, _ in cands if key not in info], feat_req_base, info)
+            if lost and attempt == 1:
+                again = await asyncio.gather(*(self.groups[i].request("/search", req, hedge=p.hedge) for i in lost),
+                                             return_exceptions=True)
+                for i, r in zip(lost, again):
+                    ok.pop(i)
+                    info = {key: v for key, v in info.items() if key[0] != i}  # addresses of the old snapshot
+                    if isinstance(r, BaseException):
+                        failed.append(i)
+                    else:
+                        ok[i] = (r[0], r[1])
+            else:
+                failed.extend(lost)
+            timings["phase2"] += (time.perf_counter() - t) * 1000
+            if not lost:
+                break
 
         # ---- rank
         t = time.perf_counter()
@@ -425,7 +406,7 @@ class Broker:
                               "filters": sq.filters.__dict__, "corrections": sq.corrections,
                               "terms": [t2.__dict__ for t2 in sq.terms], "geo": sq.geo, "meal_time": sq.meal_time},
             "partial": {"failed_shards": failed, "shards": len(self.groups)},
-            "candidates": len(cand_keys), "generations": list(self.generations()),
+            "candidates": len(cand_keys), "generations": self._generations_read(before, ok),
             "timings_ms": {k: round(v, 3) for k, v in timings.items()}, "cache_hit": False,
         }
         if p.debug:
@@ -441,8 +422,57 @@ class Broker:
         if failed:
             self.metrics.inc("partial_responses")
         if cache_key is not None and not failed:
-            self.cache.put(cache_key, self.generations(), out)
+            self.cache.put(cache_key, out["generations"], out)
         return out
+
+    def _fuse(self, ok: Dict[int, Tuple[str, dict]]):
+        """Merge every path's hits across shards by score, then fuse the paths with RRF."""
+        per_path: Dict[str, List[Tuple[float, Tuple[int, int, int]]]] = defaultdict(list)
+        for i, (_, body) in ok.items():
+            for path, pr in (body.get("paths") or {}).items():
+                for seg, doc, score in pr["hits"]:
+                    per_path[path].append((score, (i, seg, doc)))
+        ranked: Dict[str, List[Tuple[int, int, int]]] = {}
+        for path, hits in per_path.items():
+            hits.sort(key=lambda x: (-x[0], x[1]))
+            ranked[path] = [h[1] for h in hits]
+        if len(ranked) == 1:
+            path = next(iter(ranked))
+            fused = [(key, 1.0 / (self.bc["rrf_k"] + r)) for r, key in enumerate(ranked[path], start=1)]
+        else:
+            fused = rrf(ranked, k=self.bc["rrf_k"])
+        rank_of = {path: {key: r for r, key in enumerate(keys, start=1)} for path, keys in ranked.items()}
+        return ranked, rank_of, fused
+
+    async def _fetch_features(self, ok: Dict[int, Tuple[str, dict]], keys: Sequence[Tuple[int, int, int]],
+                              base: Dict[str, Any], info: Dict[Tuple[int, int, int], Any]) -> List[int]:
+        """Phase 2 for ``keys``, pinned to the phase-1 replicas; fills ``info``, returns the shards that failed."""
+        by_shard: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+        for i, seg, doc in keys:
+            by_shard[i].append((seg, doc))
+        got = await asyncio.gather(
+            *(self.groups[i].request("/features", dict(base, ctx=ok[i][1]["ctx"], docs=docs), pin=ok[i][0])
+              for i, docs in by_shard.items()), return_exceptions=True)
+        lost: List[int] = []
+        for (i, docs), r in zip(by_shard.items(), got):
+            if isinstance(r, BaseException):
+                self.metrics.inc("feature_errors")
+                lost.append(i)
+                continue
+            body = r[1]
+            for (seg, doc), row, did, summary in zip(docs, body["rows"], body["ids"], body.get("docs") or []):
+                info[(i, seg, doc)] = (dict(zip(body["names"], row)), summary or {}, did)
+        return lost
+
+    @staticmethod
+    def _generations_read(before: Tuple[Any, ...], ok: Dict[int, Tuple[str, dict]]) -> Tuple[Any, ...]:
+        """The generations a result reflects: what each answering replica said it read, and for
+        the other replicas what was known when the query started."""
+        out = []
+        for i, group in enumerate(before):
+            rep, body = ok.get(i, (None, {}))
+            out.append(tuple((name, int(body.get("generation", 0)) if name == rep else g) for name, g in group))
+        return tuple(out)
 
     def _empty(self, p: SearchParams, sq: StructuredQuery, timings: Dict[str, float], t_start: float) -> Dict[str, Any]:
         timings["total"] = (time.perf_counter() - t_start) * 1000
@@ -470,16 +500,26 @@ class Broker:
         acks: Dict[int, Any] = {}
         for i, ds in by_shard.items():
             acks[i] = await self.groups[i].broadcast(path, ds)
-        if refresh:
-            self.cache.clear()  # explicit invalidation; generation vectors moved as well
+        self._check_acks(acks)
         return {"routed": {str(i): len(ds) for i, ds in by_shard.items()},
                 "acks": {str(i): [name for name, r in a if r is not None] for i, a in acks.items()},
+                "missed": [name for a in acks.values() for name, r in a if r is None],
                 "generations": list(self.generations())}
 
     async def delete_docs(self, ids: Sequence[str]) -> Dict[str, Any]:
         out = await asyncio.gather(*(g.broadcast("/delete", {"ids": list(ids)}) for g in self.groups))
+        self._check_acks(dict(enumerate(out)))
         deleted = sum(max((r or {}).get("deleted", 0) for _, r in acks) for acks in out)
-        return {"deleted": deleted, "generations": list(self.generations())}
+        return {"deleted": deleted, "missed": [name for acks in out for name, r in acks if r is None],
+                "generations": list(self.generations())}
+
+    def _check_acks(self, acks: Dict[int, List[Tuple[str, Optional[dict]]]]) -> None:
+        """A write that no replica of a shard accepted is an error. One that only some accepted succeeds
+        and names the rest in ``missed``: nothing repairs those replicas, the caller has to retry."""
+        for i, a in acks.items():
+            self.metrics.inc("replica_write_misses", sum(r is None for _, r in a))
+            if all(r is None for _, r in a):
+                raise ShardError(f"shard {i}: no replica accepted the write", 503)
 
     def describe(self) -> Dict[str, Any]:
         return {"shards": [g.describe() for g in self.groups], "cache": self.cache.stats(),

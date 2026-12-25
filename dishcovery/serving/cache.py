@@ -1,11 +1,14 @@
 """Query-result cache with generation-based invalidation.
 
-Every shard reports a monotonically increasing index *generation* (bumped on
-refresh, delete, flush and merge). A cached entry records the generation
-vector it was computed under; it is served only while every shard is still at
-that generation. Index updates routed through the gateway bump the vector
-immediately (explicit invalidation); updates that bypass the gateway are picked
-up by the broker's generation poller within its interval.
+Every shard replica reports an increasing index *generation* (bumped on refresh,
+delete, flush and merge). A cached entry records the generations it was computed
+under — taken from the shard responses themselves, not read afterwards — and is
+served only while every replica is still known to be at that generation.
+
+The broker learns of a new generation from any response of that replica and from
+polling all replicas every ``poll_generations_s`` (1 s). A document added without
+``refresh=true`` becomes searchable at the shard's next refresh (200 ms), so a
+cached result can be out of date by at most about the sum of the two.
 """
 from __future__ import annotations
 

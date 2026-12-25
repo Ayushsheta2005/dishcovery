@@ -3,7 +3,9 @@
 Tail-at-scale techniques (Dean & Barroso, 2013):
 
 * **Replica selection** — power-of-two-choices over (outstanding requests,
-  EWMA latency), so a slow or overloaded replica sheds traffic.
+  EWMA latency), so a slow or overloaded replica sheds traffic. An EWMA only
+  learns from requests, so an avoided replica's value decays while it is idle:
+  it is tried again and, if still slow, avoided again.
 * **Hedged requests** — if the chosen replica has not answered after the
   shard's recent p95 latency, send the same request to a second replica and
   take whichever answers first. A token bucket caps hedges at ``hedge_budget``
@@ -39,12 +41,15 @@ class ReplicaState:
     failures: int = 0
     down_until: float = 0.0
     requests: int = 0
+    updated_at: float = 0.0           # when ewma_ms was last observed
+    generation: int = 0               # newest index generation this replica has reported
 
     def healthy(self, now: float) -> bool:
         return now >= self.down_until
 
-    def load_score(self) -> float:
-        return (self.outstanding + 1) * self.ewma_ms
+    def load_score(self, now: float, half_life_s: float) -> float:
+        idle = max(0.0, now - self.updated_at)
+        return (self.outstanding + 1) * self.ewma_ms * 0.5 ** (idle / half_life_s)
 
 
 @dataclass
@@ -56,6 +61,7 @@ class ClientOptions:
     hedge_budget: float = 0.05        # max fraction of requests that may be hedged
     retry: bool = True
     cooldown_s: float = 5.0
+    ewma_half_life_s: float = 2.0     # how fast an unused replica's latency is forgotten
 
 
 class _HedgeBudget:
@@ -86,7 +92,24 @@ class ShardGroup:
         self.recent_ms: deque = deque(maxlen=512)
         self.budget = _HedgeBudget(self.opts.hedge_budget)
         self.stats = {"requests": 0, "hedges": 0, "hedge_wins": 0, "failovers": 0, "errors": 0}
-        self.generation = 0
+        now = time.monotonic()
+        for r in self.replicas:
+            r.updated_at = now
+
+    @property
+    def generation(self) -> Tuple[Tuple[str, int], ...]:
+        """Newest known generation of every replica. Replicas refresh and merge on
+        their own schedule, so their numbers cannot be reduced to one."""
+        return tuple((r.name, r.generation) for r in self.replicas)
+
+    @staticmethod
+    def _saw_generation(rep: ReplicaState, body: dict) -> None:
+        # Responses can arrive out of order; shards never reuse a lower number.
+        rep.generation = max(rep.generation, int(body.get("generation", 0) or 0))
+
+    def _observe(self, rep: ReplicaState, ms: float) -> None:
+        rep.ewma_ms = 0.8 * rep.ewma_ms + 0.2 * ms
+        rep.updated_at = time.monotonic()
 
     # ------------------------------------------------------------ selection
     def _pick(self, exclude: Sequence[ReplicaState] = ()) -> Optional[ReplicaState]:
@@ -99,7 +122,8 @@ class ShardGroup:
         if len(cands) == 1:
             return cands[0]
         a, b = random.sample(cands, 2)
-        return a if a.load_score() <= b.load_score() else b
+        hl = self.opts.ewma_half_life_s
+        return a if a.load_score(now, hl) <= b.load_score(now, hl) else b
 
     def hedge_delay_ms(self) -> float:
         if len(self.recent_ms) < 20:
@@ -122,9 +146,18 @@ class ShardGroup:
                     raise ShardError(f"{rep.name} {path} -> HTTP {resp.status}: {body[:200]!r}", resp.status)
                 out = orjson.loads(body)
             ms = (time.perf_counter() - t0) * 1000.0
-            rep.ewma_ms = 0.8 * rep.ewma_ms + 0.2 * ms
+            if path == "/search":  # health checks, writes and phase 2 would dilute the estimate
+                self._observe(rep, ms)
             rep.failures = 0
+            self._saw_generation(rep, out)
             return rep, out, ms
+        except asyncio.CancelledError:
+            # The other replica answered first. How long this one kept us waiting is
+            # a lower bound on its latency; without it a slow replica looks fast.
+            ms = (time.perf_counter() - t0) * 1000.0
+            if ms > rep.ewma_ms:
+                self._observe(rep, ms)
+            raise
         except ShardError as e:
             if e.status >= 500:
                 self._mark_failure(rep)
@@ -138,6 +171,7 @@ class ShardGroup:
     def _mark_failure(self, rep: ReplicaState) -> None:
         rep.failures += 1
         rep.ewma_ms = min(rep.ewma_ms * 2 + 10, 5000.0)
+        rep.updated_at = time.monotonic()
         if rep.failures >= 3:
             rep.down_until = time.monotonic() + self.opts.cooldown_s
 
@@ -180,7 +214,6 @@ class ShardGroup:
                             p.cancel()
                         ms = (time.perf_counter() - t0) * 1000.0
                         self.recent_ms.append(ms)
-                        self.generation = max(self.generation, int(out.get("generation", 0) or 0))
                         return rep.name, out, ms
                     last_err = t.exception()
             # Every attempt failed: one failover try on a different replica.
@@ -198,11 +231,10 @@ class ShardGroup:
                     t.cancel()
 
     async def broadcast(self, path: str, payload: Any = None, method: str = "POST") -> List[Tuple[str, Optional[dict]]]:
-        """Send to every replica (writes): returns per-replica result or None on failure."""
+        """Send to every replica (writes, health): returns per-replica result or None on failure."""
         async def one(rep):
             try:
                 _, out, _ = await self._send(rep, method, path, payload)
-                self.generation = max(self.generation, int(out.get("generation", 0) or 0))
                 return rep.name, out
             except ShardError:
                 return rep.name, None
