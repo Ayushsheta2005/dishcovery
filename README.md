@@ -1,7 +1,6 @@
 # Dishcovery
 
-Search and ranking for food delivery: a C++20 search engine with a Python query, ranking and serving layer, built to be
-compared with Elasticsearch.
+Search and ranking for food delivery: a C++20 search engine with a Python query, ranking and serving layer.
 
 A query such as "cheap vegan near me open now" has to be understood, limited to restaurants that deliver to the user
 and are open, matched by words and by meaning, and then ranked. This project implements every one of those steps.
@@ -12,21 +11,30 @@ and are open, matched by words and by meaning, and then ranked. This project imp
   reciprocal rank fusion (RRF).
 - **Learned ranking:** LambdaMART over 46 features, then diversification and facets.
 - **Sharded serving:** replicas, hedged requests, consistent two-phase reads, a result cache and near-real-time writes.
-- **Measurement harness:** graded query set, significance tests, an ablation per component, an open-loop load generator
-  and an Elasticsearch baseline.
+- **Measurement harness:** ranking evaluation on human judgements, significance tests, an ablation per component, an
+  open-loop load generator and an Elasticsearch baseline.
 
 ## Status
 
 | Part | State |
 |---|---|
-| Engine, query understanding, ranking, serving | Implemented, 97 C++ and 30 Python tests passing |
-| End-to-end run on synthetic data (`make smoke`) | Works on one machine; part of the CI workflow |
-| Quality against Elasticsearch, latency at 1M and 10M documents | **Not recorded yet** |
+| Engine, query understanding, ranking, serving | Implemented, 117 C++ and 43 Python tests passing |
+| Index size, vector recall, cost of durable writes | Measured on a laptop, see [Results](#results) |
+| Latency under load | **Not measured yet** |
+| Ranking quality, including against Elasticsearch | **Not measured yet**: the evaluation on public human judgements is written but has not been run |
 
-There are no benchmark results in this repository. The harness and the Elasticsearch baseline are written, but the full
-run needs the Yelp dataset, a larger machine and hand-graded results, and none of its output is committed. `make smoke`
-prints numbers too, but they only show that the pipeline works: the data is synthetic and its hashing "embedding" does
-not capture meaning.
+## Results
+
+Measured on an Apple M5 laptop with 16 GB of memory, on 522,012 **synthetic** dishes and restaurants. Synthetic menus
+repeat dishes and words more than real ones do, which flatters compression and the vector index.
+[docs/RESULTS.md](docs/RESULTS.md) has the method and every table.
+
+| | |
+|---|---|
+| Postings on disk, one shard of 259,503 documents | 6.4 MB with PForDelta, 15.3 MB with VByte, 54.4 MB raw |
+| Vector search, recall@100 at `ef` 100 | 0.9985 at a mean of 0.15 ms (100,000 MiniLM vectors, one thread) |
+| The same with a filter that keeps 10% of documents | 0.9973 at a mean of 0.29 ms |
+| Durable writes (each acknowledged after the disk sync) | 292 per second with one writer, 1,342 with 32 writers sharing syncs |
 
 ## Architecture
 
@@ -86,7 +94,7 @@ nlohmann/json and cpp-httplib from GitHub.
 ```bash
 git clone https://github.com/Ayushsheta2005/dishcovery && cd dishcovery
 make venv build     # virtualenv in .venv, engine in build/
-make test           # 97 C++ and 30 Python tests
+make test           # 117 C++ and 43 Python tests
 make smoke          # synthetic data, index, 2 shards x 2 replicas, training, evaluation, benchmarks
 ```
 
@@ -108,9 +116,10 @@ While the cluster is up, the gateway serves a small search page at http://127.0.
 ./build/core/dishcovery_tests    # C++ unit tests
 .venv/bin/python -m pytest -q    # Python tests
 make build-asan                  # C++ tests under AddressSanitizer and UBSan
+make build-tsan                  # C++ tests under ThreadSanitizer
 ```
 
-On Linux, run the last one as `ASAN_OPTIONS=detect_leaks=0 make build-asan`: one test leaks an index on purpose to
+On Linux, run the first of these as `ASAN_OPTIONS=detect_leaks=0 make build-asan`: one test leaks an index on purpose to
 simulate a crash, and the leak checker would report it.
 
 The Porter2 stemmer is checked against 3,000 words stemmed by the reference Snowball implementation. CI builds the
@@ -127,9 +136,10 @@ bitmap takes part in the BM25 loop, so documents that cannot be delivered are ne
 "score first, filter later" modes, so the difference can be measured.
 
 **Delivery zones.** Each restaurant has a polygon, indexed as a compacted set of H3 cells. "Who delivers to me?" looks
-up the user's cell and its ancestors: at most 8 bitmaps.
+up the user's cell and its ancestors, at most 8 bitmaps, and an exact point-in-polygon test decides.
 
-**Vector search.** One HNSW graph per segment, with filtered search. When the filter leaves few documents, or the
+**Vector search.** One HNSW graph per segment, with filtered search. Identical vectors share one node: chains list the
+same dish many times, and copies would otherwise link only to each other. When the filter leaves few documents, or the
 segment is small, the engine scans the vectors exactly instead.
 
 **Query understanding.** SymSpell spelling correction ("biriyani" becomes "biryani"), segmentation ("chickenbiryani"
@@ -166,6 +176,10 @@ bash scripts/run_full.sh configs/10m.yaml latency
 
 Then grade the pooled results by hand (`dishcovery labels hand`) and run `dishcovery eval --labels hand`.
 
+Two smaller runs fit on a laptop: `configs/laptop.yaml` (522,012 synthetic documents) and
+`python -m dishcovery.experiments.wands --data data/raw/wands`, which ranks the public
+[WANDS](https://github.com/wayfair/WANDS) product-search dataset with 5-fold cross-validation on its human judgements.
+
 What the harness reports:
 
 - **Quality:** NDCG@10, MRR and Recall@100 for exact match, BM25, BM25 with query understanding, hybrid, LambdaMART and
@@ -181,13 +195,15 @@ any report computed from them is marked as diagnostic. [docs/EVALUATION.md](docs
 
 ## Limitations
 
-- **No recorded results.** See [Status](#status).
+- **Few recorded results.** No latency under load, no ranking quality and nothing at 10M documents yet.
 - **Partly synthetic data, even with Yelp.** Yelp has no menus or delivery areas, so dishes, prices and delivery
   polygons are generated from the restaurant's categories, reviews and surroundings. The 10M corpus is the Yelp corpus
   cloned into shifted cities. Click history is simulated.
 - **Small test set.** 50 queries, 5 per class, so per-class results would only be indicative.
-- **Durability window.** Writes go to the write-ahead log at once but are only forced to disk at each flush, every 5
-  seconds by default. They survive a process crash; a power failure can lose the last few seconds.
+- **Durable writes are slow.** A write is acknowledged only after its log record is on disk, about 3 ms on the laptop.
+  Concurrent writers share a sync.
+- **Replicas do not repair each other.** A replica that missed a write stays behind until it is rebuilt.
+- **Scores use per-shard statistics.** Term rarity is counted within a shard, so scores differ slightly between shards.
 - **No authentication.** Write and admin endpoints are open, so keep the cluster on a private network.
 - **JSON between broker and shards** is simple but slow for the feature-fetch step. A binary protocol is the next step.
 

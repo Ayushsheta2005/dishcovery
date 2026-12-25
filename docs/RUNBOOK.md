@@ -89,6 +89,8 @@ and re-embed and re-index it. For latency-only runs at 10M without a GPU, set `e
 `work/` is ignored by git, so copy the file into the repository together with a note of the machine it ran on, then add
 the headline numbers to the README.
 
+Numbers measured so far are in [RESULTS.md](RESULTS.md); they come from one laptop, not from the runs above.
+
 ## Operations
 
 - **Logs:** `work/<name>/logs/` (one per shard replica, suggest, gateway).
@@ -104,3 +106,5 @@ the headline numbers to the README.
   `serving.read_only: true`: replicas then share one copy and the WAL and merges are off.
 - **Ports:** shard *s* replica *r* listens on `shard_base_port + 10·s + r`, suggest on `suggest_port`, gateway on
   `gateway_port`.
+
+**Upgrading:** indexes built before the vector format change ("format2") must be rebuilt; the shard says so at startup.
