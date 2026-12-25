@@ -88,6 +88,43 @@ def _worst(runs: List[dict]) -> dict:
     return max(runs, key=lambda r: r["e2e"]["p99_ms"])
 
 
+def bench_engine(cfg: Config, args=None) -> dict:
+    """Open-loop load on the C++ shards alone: the hybrid query (BM25 + filtered vector + geo) on one replica of each
+    shard, filters not cached. The request bodies are prepared beforehand, so Python only sends and times them."""
+    from dishcovery.bench.loadgen import run_open_loop_shards
+    from dishcovery.serving.broker import SYSTEMS, SearchParams, parse_when, time_slot, Broker
+    from dishcovery.serving.gateway import load_components
+
+    qps_list = [float(x) for x in args.qps.split(",")] if getattr(args, "qps", None) else [50, 100, 200, 400, 800]
+    duration = getattr(args, "duration", None) or cfg["loadtest"]["duration_s"]
+    qu, enc, _, _ = load_components(cfg)
+    b = Broker(cfg, qu, enc, None, None)
+    bodies = []
+    for q in _queries(cfg):
+        p = SearchParams(q=q["text"], lat=q["lat"], lon=q["lon"], when=q["time"])
+        sq = b._understand(p.q, SYSTEMS["hybrid"])
+        paths: Dict[str, Any] = {"geo": {"k": b.bc["geo_k"]}}
+        if sq.terms:
+            paths["bm25"] = {"k": b.bc["bm25_k"]}
+        if sq.corrected:
+            paths["vector"] = {"k": b.bc["vector_k"], "ef": b.bc["ef"], "vector_b64": b._qvec(sq.corrected)}
+        bodies.append(json.dumps({
+            "terms": [{"text": t.text, "weight": t.weight, "group": t.group, "primary": t.source != "synonym"}
+                      for t in sq.terms],
+            "filter": b._filters(sq, p, time_slot(*parse_when(p.when))), "paths": paths, "filter_cache": False}).encode())
+    urls = [u[0] for u in cfg.shard_urls()]
+    asyncio.run(run_open_loop_shards(urls, bodies, min(qps_list), min(duration, 5), seed=99))
+    out = []
+    for i, qps in enumerate(qps_list):
+        r = asyncio.run(run_open_loop_shards(urls, bodies, qps, duration, seed=i))
+        e = r["e2e"]
+        print(f"qps {qps:>6}: achieved {r['achieved_qps']:.1f}, p50 {e['p50_ms']:.2f} ms, p95 {e['p95_ms']:.2f}, "
+              f"p99 {e['p99_ms']:.2f}, errors {r['errors']}, dropped {r['dropped']}", flush=True)
+        out.append(r)
+    return _save(cfg, "engine", {"runs": out, "docs": _doc_count(cfg), "shards": len(urls),
+                                 "distinct_bodies": len(set(bodies))})
+
+
 def _doc_count(cfg: Config) -> int:
     try:
         return sum(1 for _ in open(cfg.docs_path))

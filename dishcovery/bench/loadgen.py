@@ -25,6 +25,60 @@ from dishcovery.serving.metrics import LatencyHistogram
 TIMEOUT_S = 10.0
 
 
+async def run_open_loop_shards(urls: Sequence[str], bodies: Sequence[bytes], qps: float, duration_s: float,
+                               max_inflight: int = 256, seed: int = 0) -> dict:
+    """The same arrival process against the shards themselves: phase 1 of a query, without the Python gateway.
+
+    Every request goes to all ``urls`` (one replica of each shard) and is done when the slowest answers.
+    """
+    rng = random.Random(seed)
+    lat = LatencyHistogram()
+    stats = {"sent": 0, "ok": 0, "errors": 0, "dropped": 0}
+    inflight = 0
+    timeout = aiohttp.ClientTimeout(total=TIMEOUT_S)
+    headers = {"Content-Type": "application/json"}
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0, limit_per_host=24),
+                                     timeout=timeout) as session:
+        async def shard(u: str, body: bytes) -> None:
+            async with session.post(u + "/search", data=body, headers=headers) as r:
+                await r.read()
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
+
+        async def one(body: bytes, intended: float) -> None:
+            nonlocal inflight
+            try:
+                await asyncio.gather(*(shard(u, body) for u in urls))
+                stats["ok"] += 1
+                lat.record_ms((time.perf_counter() - intended) * 1000.0)
+            except Exception:
+                stats["errors"] += 1
+                lat.record_ms(TIMEOUT_S * 1000.0)
+            finally:
+                inflight -= 1
+
+        tasks: List[asyncio.Task] = []
+        t0 = next_t = time.perf_counter()
+        while True:
+            next_t += rng.expovariate(qps)
+            if next_t - t0 > duration_s:
+                break
+            delay = next_t - time.perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            stats["sent"] += 1
+            if inflight >= max_inflight:
+                stats["dropped"] += 1
+                lat.record_ms(TIMEOUT_S * 1000.0)
+                continue
+            inflight += 1
+            tasks.append(asyncio.ensure_future(one(rng.choice(bodies), next_t)))
+        await asyncio.gather(*tasks, return_exceptions=True)
+        wall = time.perf_counter() - t0
+    return {"target_qps": qps, "achieved_qps": stats["ok"] / wall, "duration_s": round(wall, 2), **stats,
+            "e2e": lat.summary()}
+
+
 async def run_open_loop(url: str, queries: Sequence[dict], qps: float, duration_s: float, system: str = "full",
                         k: int = 20, max_inflight: int = 512, seed: int = 0, extra: Optional[dict] = None) -> dict:
     rng = random.Random(seed)

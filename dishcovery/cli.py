@@ -264,7 +264,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_es)
 
     p = sub.add_parser("bench")
-    p.add_argument("which", choices=["load", "nrt", "partition", "codecs", "merge", "hnsw", "filter", "pruning", "hedging",
+    p.add_argument("which", choices=["load", "nrt", "partition", "codecs", "merge", "hnsw", "filter", "pruning", "engine", "hedging",
                                      "cache", "es_latency"])
     p.add_argument("--qps", help="comma list overriding loadtest.qps")
     p.add_argument("--duration", type=float)
