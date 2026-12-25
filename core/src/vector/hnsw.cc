@@ -9,7 +9,9 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace dc::vec {
 
@@ -19,7 +21,7 @@ static_assert(std::endian::native == std::endian::little, "HNSW format is little
 
 namespace {
 
-constexpr char kMagic[4] = {'H', 'N', 'S', '1'};
+constexpr char kMagic[4] = {'H', 'N', 'S', '2'};
 constexpr uint32_t kMaxM = 1024;
 // Hard cap on a node's level (stored as u8). P(level >= 31) = M^-31: never hit
 // in practice, it only bounds the damage of an extreme random draw.
@@ -205,12 +207,11 @@ struct HnswIndex::Counters {
 HnswIndex::HnswIndex() { init_layout(); }
 
 HnswIndex::HnswIndex(const float* vectors, uint32_t n, uint32_t dim, HnswParams params)
-    : vectors_(vectors), n_(n), dim_(dim), params_(params) {
+    : vectors_(vectors), docs_(n), n_(n), dim_(dim), params_(params) {
   DC_CHECK(params_.M >= 2 && params_.M <= kMaxM, "HNSW M must be in [2, 1024]");
   DC_CHECK(n == 0 || vectors != nullptr, "HNSW vectors must be non-null");
   DC_CHECK(n == 0 || dim > 0, "HNSW dim must be positive");
   init_layout();
-  pool_ = std::make_unique<ScratchPool>(n_, stride0_);
 }
 
 HnswIndex::~HnswIndex() = default;
@@ -226,6 +227,7 @@ HnswIndex& HnswIndex::operator=(HnswIndex&& other) noexcept {
 void HnswIndex::swap(HnswIndex& o) noexcept {
   using std::swap;
   swap(vectors_, o.vectors_);
+  swap(docs_, o.docs_);
   swap(n_, o.n_);
   swap(dim_, o.dim_);
   swap(params_, o.params_);
@@ -240,7 +242,40 @@ void HnswIndex::swap(HnswIndex& o) noexcept {
   swap(levels_, o.levels_);
   swap(upper_offset_, o.upper_offset_);
   swap(upper_, o.upper_);
+  swap(group_start_, o.group_start_);
+  swap(group_ids_, o.group_ids_);
   swap(pool_, o.pool_);
+}
+
+void HnswIndex::group_duplicates() {
+  const size_t bytes = static_cast<size_t>(dim_) * sizeof(float);
+  auto row = [&](uint32_t d) { return vectors_ + static_cast<size_t>(d) * dim_; };
+  std::unordered_multimap<uint64_t, uint32_t> seen;  // hash -> node
+  seen.reserve(docs_);
+  std::vector<uint32_t> node_of(docs_), first, count;
+  for (uint32_t d = 0; d < docs_; ++d) {
+    const uint64_t h = std::hash<std::string_view>{}({reinterpret_cast<const char*>(row(d)), bytes});
+    uint32_t node = static_cast<uint32_t>(first.size());
+    for (auto [it, end] = seen.equal_range(h); it != end; ++it)
+      if (std::memcmp(row(first[it->second]), row(d), bytes) == 0) {
+        node = it->second;
+        break;
+      }
+    if (node == first.size()) {
+      seen.emplace(h, node);
+      first.push_back(d);
+      count.push_back(0);
+    }
+    node_of[d] = node;
+    ++count[node];
+  }
+  n_ = static_cast<uint32_t>(first.size());
+  if (n_ == docs_) return;
+  group_start_.assign(n_ + 1, 0);
+  for (uint32_t i = 0; i < n_; ++i) group_start_[i + 1] = group_start_[i] + count[i];
+  group_ids_.resize(docs_);
+  std::vector<uint32_t> next(group_start_.begin(), group_start_.end() - 1);
+  for (uint32_t d = 0; d < docs_; ++d) group_ids_[next[node_of[d]]++] = d;
 }
 
 void HnswIndex::init_layout() {
@@ -285,7 +320,8 @@ uint32_t* HnswIndex::mutable_list(uint32_t id, uint32_t layer) {
 
 size_t HnswIndex::memory_bytes() const {
   return static_cast<size_t>(n_) * stride0_ * sizeof(uint32_t) + levels_.size() +
-         upper_offset_.size() * sizeof(uint32_t) + upper_.size() * sizeof(uint32_t);
+         upper_offset_.size() * sizeof(uint32_t) + upper_.size() * sizeof(uint32_t) +
+         (group_start_.size() + group_ids_.size()) * sizeof(uint32_t);
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +448,8 @@ void HnswIndex::select_neighbors_heuristic(const std::vector<ScoredId>& cands, u
 
 void HnswIndex::build(unsigned num_threads) {
   DC_CHECK(!built_, "HnswIndex::build called twice");
+  if (docs_ > 0) group_duplicates();
+  pool_ = std::make_unique<ScratchPool>(n_, stride0_);
   assign_levels_and_allocate();
   if (n_ > 0) {
     // Node 0 seeds the graph: it is the entry point at its own level, with no links.
@@ -551,13 +589,24 @@ void HnswIndex::add_link_locked(uint32_t from, uint32_t to, float score, uint32_
 std::vector<ScoredId> HnswIndex::search(const float* query, uint32_t k, uint32_t ef,
                                         const IdFilter* filter, SearchStats* stats) const {
   std::vector<ScoredId> out;
-  if (n_ == 0 || k == 0) return out;
+  if (docs_ == 0 || k == 0) return out;
   DC_CHECK(built_, "HnswIndex::search before build()/load()");
   ef = std::max(ef, k);
 
   ScratchPool::Lease lease = pool_->acquire();
   Scratch& s = *lease;
   Counters c;
+
+  // A node passes if any of its documents does.
+  IdFilter any_member;
+  if (filter != nullptr && !group_ids_.empty()) {
+    any_member = [&](uint32_t node) {
+      for (uint32_t i = group_start_[node]; i < group_start_[node + 1]; ++i)
+        if ((*filter)(group_ids_[i])) return true;
+      return false;
+    };
+  }
+  const IdFilter* node_filter = any_member ? &any_member : filter;
 
   // Lines 4-6: greedy descent from the entry point down to layer 1.
   ScoredId cur{entry_point_, dot(query, vec(entry_point_), dim_)};
@@ -569,12 +618,26 @@ std::vector<ScoredId> HnswIndex::search(const float* query, uint32_t k, uint32_t
   s.test_and_mark(cur.id);
   s.cand.assign(1, cur);
   s.top.clear();
-  if (filter == nullptr || (*filter)(cur.id)) s.top.push_back(cur);
-  search_layer<false>(query, 0, ef, filter, s, nullptr, c);
+  if (node_filter == nullptr || (*node_filter)(cur.id)) s.top.push_back(cur);
+  search_layer<false>(query, 0, ef, node_filter, s, nullptr, c);
 
   // Line 8: the k nearest of W.
   std::sort(s.top.begin(), s.top.end(), closer);
-  out.assign(s.top.begin(), s.top.begin() + std::min<size_t>(k, s.top.size()));
+  if (group_ids_.empty()) {
+    out.assign(s.top.begin(), s.top.begin() + std::min<size_t>(k, s.top.size()));
+  } else {
+    for (const ScoredId& node : s.top) {
+      if (out.size() >= k && node.score < out.back().score) break;
+      size_t taken = 0;  // ids ascend within a node, so its first k are enough
+      for (uint32_t i = group_start_[node.id]; i < group_start_[node.id + 1] && taken < k; ++i) {
+        if (filter != nullptr && !(*filter)(group_ids_[i])) continue;
+        out.push_back({group_ids_[i], node.score});
+        ++taken;
+      }
+    }
+    std::sort(out.begin(), out.end(), closer);
+    if (out.size() > k) out.resize(k);
+  }
   if (stats != nullptr) {
     stats->distance_computations += c.distances;
     stats->nodes_visited += c.hops;
@@ -593,17 +656,22 @@ void HnswIndex::serialize(ByteWriter& out) const {
   out.put_u32(params_.M);
   out.put_u32(params_.ef_construction);
   out.put_u64(params_.seed);
-  out.put_u32(n_);
+  out.put_u32(docs_);
   out.put_u32(dim_);
   out.put_u32(max_level_);
   out.put_u32(entry_point_);
   out.put_u64(blocks);
+  out.put_u32(n_);
   if (n_ > 0) out.put_bytes(levels_.data(), n_);
   // Pad relative to the blob start so the level-0 array is 4-byte aligned
   // whenever the blob is.
   while ((out.size() - start) % sizeof(uint32_t) != 0) out.put_u8(0);
   if (n_ > 0) out.put_bytes(level0_, static_cast<size_t>(n_) * stride0_ * sizeof(uint32_t));
   if (!upper_.empty()) out.put_bytes(upper_.data(), upper_.size() * sizeof(uint32_t));
+  if (!group_ids_.empty()) {
+    out.put_bytes(group_start_.data(), group_start_.size() * sizeof(uint32_t));
+    out.put_bytes(group_ids_.data(), group_ids_.size() * sizeof(uint32_t));
+  }
 }
 
 HnswIndex HnswIndex::load(const uint8_t* data, size_t size, const float* vectors, uint32_t n,
@@ -622,13 +690,17 @@ HnswIndex HnswIndex::load(const uint8_t* data, size_t size, const float* vectors
   const uint32_t max_level = r.get_u32();
   const uint32_t ep = r.get_u32();
   const uint64_t blocks = r.get_u64();
+  const uint32_t nodes = r.get_u32();
   DC_CHECK(p.M >= 2 && p.M <= kMaxM, "HNSW M out of range");
-  DC_CHECK(hn == n, "HNSW node count does not match the vectors");
+  DC_CHECK(hn == n, "HNSW size does not match the vectors");
+  DC_CHECK(nodes <= n && (nodes > 0 || n == 0), "HNSW node count out of range");
   DC_CHECK(hdim == dim, "HNSW dim does not match the vectors");
 
   HnswIndex idx(vectors, n, dim, p);
-  const uint8_t* lv = r.get_bytes(n);
-  idx.levels_.assign(lv, lv + n);
+  idx.n_ = nodes;
+  idx.pool_ = std::make_unique<ScratchPool>(nodes, idx.stride0_);
+  const uint8_t* lv = r.get_bytes(nodes);
+  idx.levels_.assign(lv, lv + nodes);
   uint32_t top_level = 0;
   for (uint8_t l : idx.levels_) {
     DC_CHECK(l <= kMaxLevel, "HNSW node level out of range");
@@ -636,14 +708,14 @@ HnswIndex HnswIndex::load(const uint8_t* data, size_t size, const float* vectors
   }
   DC_CHECK(max_level == top_level, "HNSW max_level inconsistent with levels");
   if (n > 0) {
-    DC_CHECK(ep < n && idx.levels_[ep] == max_level, "HNSW entry point invalid");
+    DC_CHECK(ep < nodes && idx.levels_[ep] == max_level, "HNSW entry point invalid");
   } else {
     DC_CHECK(ep == 0, "HNSW entry point invalid");
   }
   DC_CHECK(blocks == idx.compute_upper_offsets(), "HNSW upper-layer size mismatch");
 
   r.align_to(sizeof(uint32_t));
-  const uint8_t* l0 = r.get_bytes(static_cast<size_t>(n) * idx.stride0_ * sizeof(uint32_t));
+  const uint8_t* l0 = r.get_bytes(static_cast<size_t>(nodes) * idx.stride0_ * sizeof(uint32_t));
   DC_CHECK(reinterpret_cast<uintptr_t>(l0) % alignof(uint32_t) == 0,
            "HNSW level-0 section is not 4-byte aligned (align the blob start)");
   idx.level0_ = reinterpret_cast<const uint32_t*>(l0);
@@ -652,6 +724,23 @@ HnswIndex HnswIndex::load(const uint8_t* data, size_t size, const float* vectors
   const uint8_t* up = r.get_bytes(upper_words * sizeof(uint32_t));
   idx.upper_.resize(upper_words);
   if (upper_words > 0) std::memcpy(idx.upper_.data(), up, upper_words * sizeof(uint32_t));
+  if (nodes < n) {
+    auto read = [&](std::vector<uint32_t>& v, size_t count) {
+      const uint8_t* b = r.get_bytes(count * sizeof(uint32_t));
+      v.resize(count);
+      std::memcpy(v.data(), b, count * sizeof(uint32_t));
+    };
+    read(idx.group_start_, static_cast<size_t>(nodes) + 1);
+    read(idx.group_ids_, n);
+    std::vector<bool> used(n, false);
+    DC_CHECK(idx.group_start_[0] == 0 && idx.group_start_[nodes] == n, "HNSW groups invalid");
+    for (uint32_t i = 0; i < nodes; ++i)
+      DC_CHECK(idx.group_start_[i] < idx.group_start_[i + 1], "HNSW group empty");
+    for (uint32_t d : idx.group_ids_) {
+      DC_CHECK(d < n && !used[d], "HNSW group member invalid");
+      used[d] = true;
+    }
+  }
   DC_CHECK(r.remaining() == 0, "trailing bytes after HNSW blob");
 
   idx.max_level_ = max_level;

@@ -17,6 +17,13 @@
 //     each with max degree M, in a small owned array of fixed-size blocks
 //     [count, nbr_0 .. nbr_{M-1}], one block per (node, layer >= 1).
 //
+// Duplicate vectors
+//   Documents with bit-identical vectors (a chain's menu, the same dish name in
+//   many cities) share one graph node. As separate nodes they would fill each
+//   other's neighbour lists at distance zero, cutting the cluster off from the
+//   rest of the graph, and no ef could reach it. ef therefore counts distinct
+//   vectors; results are expanded back to document ids.
+//
 // Filtered search
 //   search() accepts a predicate over node ids. Traversal walks through
 //   filtered-out nodes (they still act as stepping stones), but only passing
@@ -91,10 +98,11 @@ class HnswIndex {
                                SearchStats* stats = nullptr) const;
 
   // Serialised layout (little-endian; offsets relative to the start of the blob):
-  //   "HNS1" | u32 M | u32 ef_construction | u64 seed | u32 n | u32 dim
-  //   | u32 max_level | u32 entry_point | u64 upper_blocks
-  //   | u8 levels[n] | zero pad to a multiple of 4
-  //   | u32 level0[n * (1 + 2M)] | u32 upper[upper_blocks * (1 + M)]
+  //   "HNS2" | u32 M | u32 ef_construction | u64 seed | u32 n | u32 dim
+  //   | u32 max_level | u32 entry_point | u64 upper_blocks | u32 nodes
+  //   | u8 levels[nodes] | zero pad to a multiple of 4
+  //   | u32 level0[nodes * (1 + 2M)] | u32 upper[upper_blocks * (1 + M)]
+  //   | if nodes < n: u32 group_start[nodes + 1] | u32 group_ids[n]
   // For the level-0 section to be 4-byte aligned in memory, the blob itself must
   // start at a 4-byte aligned address; callers embedding it in a larger file
   // should call out.align_to(4) (or coarser) before serialize().
@@ -109,7 +117,8 @@ class HnswIndex {
   static HnswIndex load(const uint8_t* data, size_t size, const float* vectors, uint32_t n,
                         uint32_t dim);
 
-  uint32_t size() const { return n_; }
+  uint32_t size() const { return docs_; }
+  uint32_t num_nodes() const { return n_; }  // distinct vectors
   uint32_t dim() const { return dim_; }
   uint32_t max_level() const { return max_level_; }
   uint32_t entry_point() const { return entry_point_; }
@@ -125,7 +134,10 @@ class HnswIndex {
   struct BuildState;
   struct Counters;
 
-  const float* vec(uint32_t id) const { return vectors_ + static_cast<size_t>(id) * dim_; }
+  // Lowest document id of a node; the others are copies of it.
+  uint32_t first_doc(uint32_t node) const { return group_ids_.empty() ? node : group_ids_[group_start_[node]]; }
+  const float* vec(uint32_t node) const { return vectors_ + static_cast<size_t>(first_doc(node)) * dim_; }
+  void group_duplicates();
   uint32_t max_degree(uint32_t layer) const { return layer == 0 ? m0_ : params_.M; }
   // Adjacency block [count, nbrs...] of `id` at `layer` (requires level(id) >= layer).
   const uint32_t* list(uint32_t id, uint32_t layer) const;
@@ -151,7 +163,8 @@ class HnswIndex {
   void swap(HnswIndex& other) noexcept;
 
   const float* vectors_ = nullptr;
-  uint32_t n_ = 0;
+  uint32_t docs_ = 0;     // vectors
+  uint32_t n_ = 0;        // graph nodes (distinct vectors once built)
   uint32_t dim_ = 0;
   HnswParams params_;
   uint32_t m0_ = 0;       // layer-0 max degree (2*M)
@@ -166,6 +179,8 @@ class HnswIndex {
   std::vector<uint8_t> levels_;         // random level per node
   std::vector<uint32_t> upper_offset_;  // per node: first block index in upper_ (if level >= 1)
   std::vector<uint32_t> upper_;         // blocks for (node, layer >= 1), node-major
+  std::vector<uint32_t> group_start_;   // node -> range in group_ids_; both empty without duplicates
+  std::vector<uint32_t> group_ids_;
   mutable std::unique_ptr<ScratchPool> pool_;  // reusable visited arrays + heaps
 };
 

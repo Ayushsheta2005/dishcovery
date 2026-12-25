@@ -90,7 +90,7 @@ std::vector<uint8_t> serialized(const HnswIndex& idx) {
 }
 
 // Header: magic(4) M(4) efc(4) seed(8) n(4) dim(4) max_level(4) entry(4) blocks(8).
-constexpr size_t kHeaderBytes = 44;
+constexpr size_t kHeaderBytes = 48;
 
 // Shared clustered data set + serially built index (built once, reused).
 struct Fixture {
@@ -439,4 +439,37 @@ TEST(Hnsw, LevelDistribution) {
   EXPECT_NEAR(l1, expect1, 4 * std::sqrt(expect1));
   EXPECT_NEAR(l2, expect2, 4 * std::sqrt(expect2) + 1);
   EXPECT_GE(f.index.max_level(), 2u);
+}
+
+// Chains and cloned cities give many documents the same embedding. Every copy
+// must be reachable, whichever way the graph is built, loaded or filtered.
+TEST(Hnsw, RecallWithManyIdenticalVectors) {
+  const uint32_t n = 12000, dim = 32, distinct = 120;
+  const auto centers = random_unit_vectors(10, dim, 71);
+  const auto pool = sample_mixture(centers, distinct, dim, 0.6f, 72);
+  std::vector<float> base(size_t(n) * dim);
+  uint64_t x = 73;
+  for (uint32_t i = 0; i < n; ++i)
+    std::copy_n(&pool[size_t((x = x * 6364136223846793005ull + 1) >> 33) % distinct * dim], dim, &base[size_t(i) * dim]);
+  const auto queries = sample_mixture(centers, 100, dim, 0.6f, 74);
+  for (unsigned threads : {1u, 4u}) {
+    HnswIndex built(base.data(), n, dim, HnswParams{});
+    built.build(threads);
+    EXPECT_EQ(built.size(), n);
+    EXPECT_EQ(built.num_nodes(), distinct);
+    const auto bytes = serialized(built);
+    HnswIndex idx = HnswIndex::load(bytes.data(), bytes.size(), base.data(), n, dim);
+    const IdFilter third = [](uint32_t id) { return id % 3 == 0; };
+    for (const IdFilter* filter : {(const IdFilter*)nullptr, &third}) {
+      size_t right = 0;
+      for (uint32_t q = 0; q < 100; ++q) {
+        const float* qv = &queries[size_t(q) * dim];
+        const auto want = brute_force_topk(base.data(), n, dim, qv, 150, filter);
+        const auto got = idx.search(qv, 150, 150, filter);
+        ASSERT_EQ(got.size(), want.size());
+        for (size_t i = 0; i < got.size(); ++i) right += got[i].id == want[i].id;
+      }
+      EXPECT_GE(right / 15000.0, 0.99);
+    }
+  }
 }
