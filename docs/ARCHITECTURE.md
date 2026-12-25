@@ -29,7 +29,7 @@ Example: "cheap vegan near me open now" sent from Philadelphia at Saturday 13:00
 2. **Phase 1, scatter.** For each shard, P2C picks a replica and the request is hedged after that shard's p95.
 3. **Shard.** For each segment, the filter is materialised:
    1. the `diet:vegan` bitmap
-   2. ∩ the delivery cover of the user's H3 cell and its ancestors
+   2. ∩ the delivery cover of the user's H3 cell and its ancestors, then the exact delivery polygon
    3. then doc-value checks on the survivors (`price_tier ≤ 2`, open at slot 278)
 
    The result is cached. The vector path runs filtered HNSW, or a brute-force scan if few documents are
@@ -41,7 +41,7 @@ Example: "cheap vegan near me open now" sent from Philadelphia at Saturday 13:00
    It returns ~33 signals per document plus stored summaries.
 6. **Ranking.** The broker adds QU-agreement, temporal and behavioural features, scores with LambdaMART (in a
    thread), applies MMR with a per-restaurant cap, computes facets, returns the top 20, and caches the result
-   under the shard generation vector.
+   under the generations of the replicas that answered.
 
 The response carries `timings_ms` for every stage, plus the maximum per-shard time for each shard stage.
 
@@ -51,11 +51,12 @@ The response carries `timings_ms` for every stage, plus the maximum per-shard ti
 2. The broker embeds the document (if no vector is given), routes it to `fnv1a64(restaurant_id) % S`, and
    broadcasts it to every replica of that shard.
 3. Each replica:
-   1. appends the document to its WAL and buffer
-   2. tombstones any older version in existing segments
-   3. within ≤ `refresh_ms`, builds a RAM segment and publishes a new snapshot (the generation rises)
-   4. on a schedule, merges RAM segments into a disk segment, writes the commit point and rotates the WAL
-   5. lets the background merge policy compact disk segments
+   1. appends the document to its WAL and buffer, and replies once the WAL is on disk
+   2. within ≤ `refresh_ms`, builds a RAM segment and publishes a snapshot in which the new version replaces the
+      old one (the generation rises)
+   3. on a schedule, merges RAM segments into a disk segment, writes the commit point and deletes the WAL files
+      it covers
+   4. lets the background merge policy compact disk segments
 4. The broker's result cache stops serving entries computed under the old generation.
 
 ## On-disk layout of one shard
@@ -63,7 +64,8 @@ The response carries `timings_ms` for every stage, plus the maximum per-shard ti
 ```
 shard_0/
   COMMIT                      generation, live segment list, tombstone files (atomic rename)
-  wal.log  wal.<gen>.*.log    write-ahead log (rotated at flush)
+  wal.log  wal.<seq>.log      write-ahead log (rotated at flush; length + CRC records)
+  LOCK                        held by the one writer
   del_<uid>_<gen>.rbm         tombstones (Roaring) per segment
   seg_00000012/
     meta.json                 doc count, codec, field length sums, flags

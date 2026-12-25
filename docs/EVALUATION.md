@@ -1,5 +1,27 @@
 # Evaluation methodology
 
+There are two evaluations, because only one of them has human judgements today.
+
+| | Corpus | Judgements | What it can show |
+|---|---|---|---|
+| **WANDS** | 42,994 Wayfair products, 480 queries | 233,448, by people | quality of the text, vector, fusion and ranking stages |
+| **Food search** | the Yelp corpus, 50 queries | none yet: needs hand labels | the whole system, including delivery zones and hours |
+
+Anything scored on weak labels is a check that the pipeline runs. The ranker is trained on that same heuristic, so a
+high NDCG on it only says that the model copied it.
+
+## WANDS
+
+```bash
+# product.csv, query.csv and label.csv (19 MB, MIT) from github.com/wayfair/WANDS/tree/main/dataset
+python -m dishcovery.experiments.wands --data data/raw/wands
+```
+
+Grades are Exact 2, Partial 1, Irrelevant 0. LambdaMART is scored by 5-fold cross-validation over queries with fixed
+settings. `--es http://localhost:9200` adds Elasticsearch with its defaults.
+
+# Food search
+
 ## Test set: 50 hand-labelled queries
 
 `data/eval/queries.jsonl` has 5 queries in each of 10 classes:
@@ -65,6 +87,7 @@ All systems apply the same delivery-zone constraint, Elasticsearch via `geo_shap
   - Orders depend on the grade, given a click.
 
   Training labels are the **inverse-propensity-weighted** click rate, bucketed into grades. Behavioural features
-  (CTR, CVR) come from a *separate* simulated history window.
+  (CTR, CVR) come from a *separate* simulated history, and for each query only from queries about
+  other dishes. The test part of the split (by dish) is read once, after early stopping.
 
 Any report computed on weak labels is stamped "DIAGNOSTIC ONLY" in its provenance line.
